@@ -700,7 +700,16 @@
   }
 
   let storageFailed = false;
-  async function loadStorage() {
+  // One load at a time. A frame that shows a new walk stamp while the page's
+  // own load is still out would only send the same two requests again; the
+  // next frame compares against what that load brings and asks if it was not
+  // enough.
+  let storageLoad = null;
+  function loadStorage() {
+    if (!storageLoad) storageLoad = readStorage().finally(() => { storageLoad = null; });
+    return storageLoad;
+  }
+  async function readStorage() {
     reloadAt = Date.now();
     let snap;
     try { snap = await getJSON("/api/storage"); } catch (err) {
@@ -1130,8 +1139,12 @@
   // poller goes idle and stops touching /proc and the Docker socket entirely.
   // A phone suspends the page on lock anyway; either way, reconnect and
   // refresh the moment it is visible again.
+  // Handled once per change of state, however many times the event arrives.
+  let tabVisible = !document.hidden;
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { disconnect(); setConn("down", "paused"); return; }
+    if (document.hidden !== tabVisible) return;
+    tabVisible = !document.hidden;
+    if (!tabVisible) { disconnect(); setConn("down", "paused"); return; }
     connect();
     loadPage();
   });
@@ -1220,9 +1233,11 @@
   // What a fresh page asks for besides the stream. A tab opened in the
   // background asks for nothing until it is first shown: listing a folder
   // queues walks, and nobody is looking at the answer.
+  // A hide and show in quick succession lands here twice before the first
+  // answers, and the second finds the loads still out.
+  let pageLoad = null;
   function loadPage() {
-    loadStorage();
-    loadTimeline();
+    if (!pageLoad) pageLoad = Promise.all([loadStorage(), loadTimeline()]).finally(() => { pageLoad = null; });
   }
 
   connect();
