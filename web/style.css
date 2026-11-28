@@ -271,6 +271,14 @@ main { max-width: var(--page-max); margin: 0 auto; padding: 12px var(--pad-r) 28
 .ctr-tbl td:first-child { max-width: 0; width: 45%; }
 .ctr-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ctr-sub { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Lifecycle flags. Text stays at full contrast in both themes; only the outline
+   carries the colour, so nothing leans on amber or red type. */
+.badge {
+  display: inline-block; margin-right: 6px; padding: 0 5px; line-height: 15px;
+  font-size: 10px; font-weight: 600; letter-spacing: .01em;
+  color: var(--text-secondary); border: 1px solid var(--baseline); border-radius: 8px;
+}
+.badge.bad { color: var(--text-primary); border-color: var(--status-critical); }
 .ctr-bar { height: 3px; border-radius: 2px; background: var(--track-ok); margin-top: 5px; overflow: hidden; }
 .ctr-bar i { display: block; height: 100%; background: var(--series-1); border-radius: 2px; transition: width .3s ease; }
 /* Port mappings. These sit in the same quiet register as .ctr-sub above: 11px,

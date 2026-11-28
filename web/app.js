@@ -256,6 +256,25 @@
   }
   function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
 
+  // Small flags in the sub-line, only for what says something: a container
+  // that crash-looped overnight looks healthy by morning, and these are the
+  // only trace. They come first so a narrow row truncates the status, not them.
+  function badge(text, title, bad) {
+    return '<span class="badge' + (bad ? " bad" : "") + '" title="' + escapeHtml(title) + '">' + escapeHtml(text) + "</span>";
+  }
+  function badges(c) {
+    const out = [];
+    if (c.restarts > 0) {
+      out.push(badge("↻ " + c.restarts, c.restarts === 1 ? "restarted once" : "restarted " + c.restarts + " times", false));
+    }
+    if (c.oom_killed) out.push(badge("out of memory", "Last stopped because it ran out of memory", true));
+    if (c.state === "exited" && c.exit_code) out.push(badge("exit " + c.exit_code, "Exited with code " + c.exit_code, true));
+    if (c.health === "unhealthy" && c.failing > 0) {
+      out.push(badge("failing " + c.failing + "×", "The health check has failed " + c.failing + " times in a row", true));
+    }
+    return out.join("");
+  }
+
   function fillRow(row, c) {
     const running = c.state === "running";
     const bad = c.health === "unhealthy" || (!running && c.state !== "exited");
@@ -264,7 +283,7 @@
     // where it can be skimmed past rather than eating the name column.
     const sub = [c.project, running ? c.status : c.state + " · " + c.status].filter(Boolean).join(" · ");
     setHTML(row.head, '<div class="name-cell"><i class="dot ' + dot + '"></i><span class="ctr-name">' +
-      escapeHtml(c.name) + '</span></div><div class="ctr-sub">' + escapeHtml(sub) + "</div>" + portLine(c));
+      escapeHtml(c.name) + '</span></div><div class="ctr-sub">' + badges(c) + escapeHtml(sub) + "</div>" + portLine(c));
     // Bar width is capped at one full core so a 300% spike stays readable.
     const width = Math.min(100, c.cpu) + "%";
     if (row.bar.style.width !== width) row.bar.style.width = width;
