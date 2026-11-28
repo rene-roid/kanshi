@@ -104,6 +104,7 @@ func New(cfg config.Config, web fs.FS, version string, logf func(string, ...any)
 	for _, w := range cfg.Warnings {
 		logf("warning: %s", w)
 	}
+	config.RemoveLeftovers(cfg.File)
 	r := roots.NewResolver(cfg.StorageRoots, cfg.HostRoot)
 	hostname, _ := os.Hostname()
 	return &Server{
