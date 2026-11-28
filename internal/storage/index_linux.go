@@ -138,8 +138,10 @@ func readIndex(f *os.File) (*index, error) {
 		return nil, errIndex
 	}
 
+	// Room for the directories a walk will add, so that a tree which grew a
+	// little does not need a second copy of the whole index to hold them.
 	var b [indexRecordLen]byte
-	ix.dirs = make([]dirRecord, dirs)
+	ix.dirs = make([]dirRecord, dirs, dirs+dirs/16+64)
 	for i := range ix.dirs {
 		if _, err := io.ReadFull(r, b[:]); err != nil {
 			return nil, err

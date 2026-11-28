@@ -59,7 +59,8 @@ var atFDCWD = -100
 // so a directory of a million files costs no more memory than an empty one.
 type dirReader struct {
 	buf   []byte
-	st    syscall.Stat_t
+	name  []byte
+	st    syscall.Stat_t // the entry being shown to visit
 	entry dirEntry
 	stats int // entries stat'ed so far, which is most of what a read costs
 
@@ -82,7 +83,13 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 		return 0, err
 	}
 	defer syscall.Close(fd)
+	return r.scan(fd, path, false, visit)
+}
 
+// scan is read on a directory that is already open. With dirsOnly it shows
+// only the folders: a regular file is passed over on its d_type alone, which
+// leaves out the stat that is most of what reading a directory costs.
+func (r *dirReader) scan(fd int, path []byte, dirsOnly bool, visit func(*dirEntry)) (int, error) {
 	seen := 0
 	for {
 		n, err := syscall.Getdents(fd, r.buf)
@@ -105,7 +112,7 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 			}
 			// d_type comes back with the directory entry, so symlinks,
 			// sockets and devices are rejected without a stat at all.
-			if typ != syscall.DT_DIR && typ != syscall.DT_REG && typ != syscall.DT_UNKNOWN {
+			if typ != syscall.DT_DIR && typ != syscall.DT_UNKNOWN && (typ != syscall.DT_REG || dirsOnly) {
 				continue
 			}
 			if len(name) == 0 || (name[0] == '.' && (len(name) == 1 || (len(name) == 2 && name[1] == '.'))) {
@@ -121,7 +128,11 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 			switch r.st.Mode & syscall.S_IFMT {
 			case syscall.S_IFDIR:
 				r.entry.dir, r.entry.dev = true, uint64(r.st.Dev)
+				r.entry.stamp = stamp{ino: uint64(r.st.Ino), ctime: r.st.Ctim.Nano()}
 			case syscall.S_IFREG:
+				if dirsOnly {
+					continue
+				}
 				r.entry.size = int64(r.st.Blocks) * 512
 				if r.st.Nlink > 1 {
 					r.entry.key = uint64(r.st.Dev)<<48 | uint64(r.st.Ino)
@@ -133,6 +144,17 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 		}
 	}
 	return seen, nil
+}
+
+// statName stats one name in the open directory fd, whose path is dir. The
+// result is the reader's own, and lasts until its next call.
+func (r *dirReader) statName(fd int, dir []byte, name string) (*syscall.Stat_t, error) {
+	r.name = append(append(r.name[:0], name...), 0)
+	r.stats++
+	if err := statAt(fd, dir, r.name[:len(name)], &r.st); err != nil {
+		return nil, err
+	}
+	return &r.st, nil
 }
 
 // lookup finds the folder called seg in dir and returns the filesystem it is
