@@ -127,6 +127,16 @@ main { max-width: var(--page-max); margin: 0 auto; padding: 12px var(--pad-r) 28
 .minitable dt { color: var(--text-muted); font-size: 12px; }
 .minitable dd { margin: 0; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 
+/* A stall that matters gets a weight and a dot as well as a colour: amber text
+   would not clear contrast on the light surface, and colour alone is no signal. */
+.stall.warn, .stall.crit { font-weight: 650; color: var(--text-primary); }
+.stall.warn::before, .stall.crit::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  margin-right: 4px; vertical-align: 1px;
+}
+.stall.warn::before { background: var(--status-warning); }
+.stall.crit::before { background: var(--status-critical); }
+
 /* Per-core bars: nominal categories, so one hue for all of them — the height
    already carries the value and a ramp would double-encode it. */
 .cores { display: flex; align-items: stretch; gap: 2px; height: 34px; margin-top: 14px; }
