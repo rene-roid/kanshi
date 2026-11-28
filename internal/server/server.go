@@ -96,6 +96,9 @@ func New(cfg config.Config, web fs.FS, version string, logf func(string, ...any)
 	if err != nil {
 		return nil, err
 	}
+	for _, w := range cfg.Warnings {
+		logf("warning: %s", w)
+	}
 	r := roots.NewResolver(cfg.StorageRoots, cfg.HostRoot)
 	hostname, _ := os.Hostname()
 	return &Server{
