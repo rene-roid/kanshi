@@ -104,11 +104,11 @@ func (f *frontier) reset() {
 	f.dirs = f.dirs[:0]
 }
 
-// walk sizes one folder. With an index from the last walk of it, only the
-// directories that changed since are read in full, and the result is the tree
-// a full walk would give.
-func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
-	p := w.begin(rootPath, false)
+// walk sizes one folder. With an index from the last walk of it, and unless
+// full is set, only the directories that changed since are read in full, and
+// the result is the tree a full walk would give.
+func (w *walker) walk(ctx context.Context, rootPath string, full bool) (*tree, error) {
+	p := w.begin(rootPath, full)
 	t, err := w.bfs(ctx, rootPath, p)
 	if p == nil || err != nil || p.done() {
 		return t, err

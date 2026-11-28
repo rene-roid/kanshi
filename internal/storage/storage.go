@@ -117,6 +117,10 @@ type job struct {
 	// was asked for. A walk that only refreshes an old size is not urgent,
 	// and is given up once nobody is watching.
 	urgent bool
+	// Read every directory rather than trusting the index of the last walk:
+	// a rescan asked for by hand, which is the one way to catch a file
+	// written in place that the index cannot see.
+	full bool
 }
 
 // Scanner answers listings from the disk and the cache, and walks folders
@@ -401,7 +405,8 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 }
 
 // Rescan re-walks every subfolder of one directory that was not sized in the
-// last StorageMinRescan, ahead of anything already queued.
+// last StorageMinRescan, ahead of anything already queued. Each is walked in
+// full, not from its index.
 func (s *Scanner) Rescan(rootIdx int, rel string) (Status, bool) {
 	o, ok := s.open(newDirReader(), rootIdx, rel, nil)
 	if !ok {
@@ -413,7 +418,9 @@ func (s *Scanner) Rescan(rootIdx int, rel string) (Status, bool) {
 		if c, ok := cached[nameKey(name)]; ok && time.Since(c.at) < s.cfg.StorageMinRescan {
 			continue
 		}
-		jobs = append(jobs, s.job(o.dir, name))
+		j := s.job(o.dir, name)
+		j.full = true
+		jobs = append(jobs, j)
 	}
 	s.enqueue(jobs, true)
 	return s.Status(), true
@@ -431,8 +438,11 @@ func (s *Scanner) job(dir, name string) job {
 // dropped in its favour. Urgent jobs, the ones a listing is waiting on, go to
 // the front, and so does a queued folder that already covers one.
 //
-// Urgency follows whatever ends up doing the work: the walk already running,
-// a queued folder that moves up, or a new folder that replaces urgent ones.
+// Whatever ends up doing the work takes on what was asked of the folders it
+// stands in for: the walk already running, a queued folder that moves up, or
+// a new folder that replaces queued ones. A walk is urgent if any of them
+// was, and full if any of them was. A walk running from the index cannot
+// become a full one part-way, so a full walk inside it is queued after it.
 //
 // A folder with twenty thousand subfolders queues them all in one call, under
 // the lock every live frame takes, so each job costs a few map lookups (its
@@ -442,44 +452,51 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 		return
 	}
 	s.mu.Lock()
-	currentKey := ""
+	var cur *job
 	if s.current != nil && !s.stopped {
-		currentKey = s.current.key
+		cur = s.current
 	}
 	// What this call puts in the queue, in the order given. A folder that was
-	// already queued and only moves up front is a bare key here, filled in
-	// from the queue below.
+	// already queued and only moves up front is a bare key here, carrying
+	// what it absorbed, and is filled in from the queue below.
 	var batch []job
-	added := map[string]struct{}{}
+	added := map[string]int{} // new folders, by their place in batch
 	moved := map[string]int{}
 	for _, j := range jobs {
+		j.urgent = urgent
 		// Nothing queued is inside anything else queued, so at most one
 		// queued folder covers this one.
 		cover, covered := j.key, true
-		for covered && cover != currentKey {
+		for covered {
+			if cur != nil && cover == cur.key && (cur.full || !j.full) {
+				break
+			}
 			if _, queued := s.queued[cover]; queued {
 				break
 			}
 			cover, covered = parentKey(cover)
 		}
-		if !covered {
-			j.urgent = urgent
+		switch {
+		case !covered:
 			s.queued[j.key] = struct{}{}
-			added[j.key] = struct{}{}
+			added[j.key] = len(batch)
 			batch = append(batch, j)
-			continue
-		}
-		if !urgent {
-			continue
-		}
-		if cover == currentKey {
-			s.current.urgent = true
-			continue
-		}
-		_, isNew := added[cover]
-		if _, isMoved := moved[cover]; !isNew && !isMoved {
-			moved[cover] = len(batch)
-			batch = append(batch, job{key: cover})
+		case cur != nil && cover == cur.key:
+			cur.absorb(j)
+		default:
+			i, isNew := added[cover]
+			if !isNew {
+				if !j.urgent && !j.full {
+					continue
+				}
+				var isMoved bool
+				if i, isMoved = moved[cover]; !isMoved {
+					i = len(batch)
+					moved[cover] = i
+					batch = append(batch, job{key: cover})
+				}
+			}
+			batch[i].absorb(j)
 		}
 	}
 	if len(batch) == 0 {
@@ -490,55 +507,65 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	// A walk of a new folder makes the ones inside it redundant, queued
 	// before or in this same call. outer finds the new folder that key is
 	// inside and no other new folder contains.
-	outer := func(key string) (string, bool) {
-		found := ""
+	outer := func(key string) (int, bool) {
+		found := -1
 		for key, ok := parentKey(key); ok; key, ok = parentKey(key) {
-			if _, in := added[key]; in {
-				found = key
+			if i, in := added[key]; in {
+				found = i
 			}
 		}
-		return found, found != ""
+		return found, found >= 0
 	}
-	var waitedFor map[string]struct{}
+	for k, i := range added {
+		if by, inside := outer(k); inside {
+			batch[by].absorb(batch[i])
+			delete(s.queued, k)
+		}
+	}
 	kept := s.queue[:0]
 	for _, q := range s.queue {
-		if by, ok := outer(q.key); ok {
+		i, isMoved := moved[q.key]
+		if isMoved {
+			q.absorb(batch[i])
+		}
+		switch by, inside := outer(q.key); {
+		case inside:
+			batch[by].absorb(q)
 			delete(s.queued, q.key)
-			if q.urgent {
-				if waitedFor == nil {
-					waitedFor = map[string]struct{}{}
-				}
-				waitedFor[by] = struct{}{}
-			}
-		} else if i, ok := moved[q.key]; ok {
-			q.urgent = true
+		case isMoved && batch[i].urgent:
 			batch[i] = q
-		} else {
+		default:
+			// Asked for a full walk, not moved: it keeps its place.
+			if isMoved {
+				batch[i].key = ""
+			}
 			kept = append(kept, q)
 		}
 	}
-	fresh := batch[:0]
+	clear(s.queue[len(kept):])
+	var front, back []job
 	for _, j := range batch {
-		_, isNew := added[j.key]
-		if _, inside := outer(j.key); isNew && inside {
-			delete(s.queued, j.key)
-		} else if _, still := s.queued[j.key]; still {
-			if _, ok := waitedFor[j.key]; ok {
-				j.urgent = true
-			}
-			fresh = append(fresh, j)
+		if _, still := s.queued[j.key]; !still {
+			continue
+		}
+		if urgent && j.urgent {
+			front = append(front, j)
+		} else {
+			back = append(back, j)
 		}
 	}
-	if urgent {
-		s.queue = append(fresh, kept...)
-	} else {
-		s.queue = append(kept, fresh...)
-	}
+	s.queue = append(append(front, kept...), back...)
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
 	default: // already pending
 	}
+}
+
+// absorb has j do the walk o was queued for as well.
+func (j *job) absorb(o job) {
+	j.urgent = j.urgent || o.urgent
+	j.full = j.full || o.full
 }
 
 // DropStale gives up on the walks nobody is waiting for: the ones that would
@@ -701,7 +728,7 @@ func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 		stop()
 	}
 	s.mu.Unlock()
-	t, err := w.walk(walking, j.path)
+	t, err := w.walk(walking, j.path, j.full)
 	if ctx.Err() != nil {
 		return
 	}

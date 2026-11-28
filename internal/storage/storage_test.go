@@ -460,6 +460,57 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	}
 }
 
+// A full walk asked for inside a folder that is queued makes that folder's
+// walk a full one. Inside a walk already running from its index it has to
+// wait for its own.
+func TestAFullWalkIsNotLeftToOneFromTheIndex(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	j := func(p string, full bool) job {
+		p = filepath.Join(string(filepath.Separator), filepath.FromSlash(p))
+		return job{path: p, key: roots.Key(p), full: full}
+	}
+	type got struct {
+		path         string
+		urgent, full bool
+	}
+	queue := func() []got {
+		var out []got
+		for _, q := range s.queue {
+			out = append(out, got{filepath.ToSlash(q.path[1:]), q.urgent, q.full})
+		}
+		return out
+	}
+
+	s.enqueue([]job{j("x", false), j("y", false)}, false)
+	s.enqueue([]job{j("y/a", true)}, false)
+	if q, want := queue(), []got{{"x", false, false}, {"y", false, true}}; !slices.Equal(q, want) {
+		t.Errorf("queue = %v, want %v: y takes on the full walk and keeps its place", q, want)
+	}
+	s.enqueue([]job{j("x/a", true)}, true)
+	if q, want := queue(), []got{{"x", true, true}, {"y", false, true}}; !slices.Equal(q, want) {
+		t.Errorf("queue = %v, want %v", q, want)
+	}
+
+	// A new folder that replaces a full one inside it is full too.
+	s.enqueue([]job{j("z/a", true)}, false)
+	s.enqueue([]job{j("z", false)}, false)
+	if q := queue(); q[2] != (got{"z", false, true}) {
+		t.Errorf("queue = %v, want z full in place of z/a", q)
+	}
+
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run", false)}, false)
+	s.next()
+	s.enqueue([]job{j("run/a", false)}, true)
+	if q := queue(); len(q) != 0 || !s.current.urgent {
+		t.Errorf("queue = %v, want run/a left to the walk of run", q)
+	}
+	s.enqueue([]job{j("run/a", true), j("run", true)}, true)
+	if q, want := queue(), []got{{"run", true, true}}; !slices.Equal(q, want) {
+		t.Errorf("queue = %v, want %v after the walk of run from its index", q, want)
+	}
+}
+
 func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
 	s := scanner(t, t.TempDir())
 	j := func(p string) job {
@@ -773,7 +824,7 @@ func TestAHugeDirectoryIsPacedFromInside(t *testing.T) {
 		work(5*time.Millisecond, 5*time.Millisecond)
 		return used()
 	}
-	if _, err := w.walk(context.Background(), dir); err != nil {
+	if _, err := w.walk(context.Background(), dir, false); err != nil {
 		t.Fatal(err)
 	}
 	ms := time.Millisecond
@@ -787,7 +838,7 @@ func TestAHugeDirectoryIsPacedFromInside(t *testing.T) {
 		cancel()
 		return ctx.Err()
 	}
-	if tree, err := w.walk(ctx, dir); tree != nil || !errors.Is(err, context.Canceled) {
+	if tree, err := w.walk(ctx, dir, false); tree != nil || !errors.Is(err, context.Canceled) {
 		t.Errorf("walk = %v, %v, want it cancelled", tree, err)
 	}
 }

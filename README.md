@@ -173,7 +173,7 @@ cache file; the ones it has never seen, or not for six hours, are measured in th
 and disk priority and throttled to a tenth of one core. The first visit to `/` still measures most of the disk
 once. After that, opening a folder is instant, restarts included, and only folders someone opens are measured
 again, and only while someone is looking: re-measuring stops when the last browser leaves. **Rescan** re-measures
-the folders on screen.
+the folders on screen, reading every file again, which also catches a file that was written in place.
 
 ## Updating
 

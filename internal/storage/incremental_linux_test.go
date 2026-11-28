@@ -149,7 +149,7 @@ func (x *walks) run(indexed bool) (*tree, int) {
 		w.index = newIndexStore(x.cache, func(err error) { x.t.Errorf("index: %v", err) })
 		w.index.now = func() time.Time { return x.now() }
 	}
-	tree, err := w.walk(context.Background(), x.root)
+	tree, err := w.walk(context.Background(), x.root, false)
 	if err != nil {
 		x.t.Fatal(err)
 	}
@@ -642,5 +642,63 @@ func TestAnIndexThatCannotBeWrittenIsSaidOnce(t *testing.T) {
 	}
 	if st := s.Status(); st.Error != nil {
 		t.Errorf("status = %+v: an index is not the cache, and the page has nothing to say about it", st)
+	}
+}
+
+// drainAt walks everything queued, by one walker whose clock says it is this
+// far from now, as drain would.
+func drainAt(t *testing.T, s *Scanner, ahead time.Duration) {
+	t.Helper()
+	at := time.Now().Add(ahead)
+	w := s.newWalker()
+	w.index.now = func() time.Time { return at }
+	for {
+		j, ok := s.next()
+		if !ok {
+			return
+		}
+		s.walkOne(context.Background(), w, j)
+	}
+}
+
+func TestARescanCatchesAnOldFileGrownInPlace(t *testing.T) {
+	root := grove(t)
+	age(t, root)
+	db := filepath.Join(t.TempDir(), "storage.cache")
+	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
+	defer s.Close()
+	s.List(0, "")
+	drainAt(t, s, 72*time.Hour)
+	if l, _ := s.List(0, ""); dirSizes(l)["b"] != 44<<10 {
+		t.Fatalf("b = %d, want %d", dirSizes(l)["b"], 44<<10)
+	}
+	grow(t, filepath.Join(root, "b", "b1.bin"), 64<<10)
+
+	// Gone stale, b is walked from its index, which cannot see the write.
+	s.cfg.StorageInterval = time.Nanosecond
+	s.List(0, "")
+	s.cfg.StorageInterval = time.Hour
+	drainAt(t, s, 72*time.Hour)
+	if l, _ := s.List(0, ""); dirSizes(l)["b"] != 44<<10 {
+		t.Fatalf("b = %d from the index, want the %d it was before the write", dirSizes(l)["b"], 44<<10)
+	}
+
+	// A rescan reads it all. Asked for while the same folders are queued as
+	// stale, it is still a full walk: the queued ones take it on.
+	s.cfg.StorageInterval = time.Nanosecond
+	s.List(0, "")
+	s.cfg.StorageInterval = time.Hour
+	s.cfg.StorageMinRescan = 0
+	if st, _ := s.Rescan(0, ""); st.Queued != 4 {
+		t.Fatalf("status = %+v, want a, b, c and d queued once each", st)
+	}
+	for _, q := range s.queue {
+		if !q.full || !q.urgent {
+			t.Errorf("%s is queued as %+v, want an urgent full walk", q.label, q)
+		}
+	}
+	drainAt(t, s, 72*time.Hour)
+	if l, _ := s.List(0, ""); dirSizes(l)["b"] != 108<<10 || l.Size != 308<<10 {
+		t.Errorf("after the rescan b = %d of %d, want %d of %d", dirSizes(l)["b"], l.Size, 108<<10, 308<<10)
 	}
 }

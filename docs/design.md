@@ -112,8 +112,10 @@ cover that, in order:
 
 What is left is this: a file smaller than 1 GiB that nobody had written to for two days, and that is then written
 in place, is counted at its old size until the next full walk of the folder it is in. That can be up to 24 hours,
-and longer if nobody opens the storage map, since nothing is measured for an empty room. **Rescan** does not
-shorten it: a rescan walks from the index too.
+and longer if nobody opens the storage map, since nothing is measured for an empty room. **Rescan** is the way to
+see it sooner: a rescan reads every directory rather than trusting the index, and leaves a fresh one behind. A
+folder that is already queued when a rescan covers it becomes a full walk too. One that is being walked from its
+index right then cannot change course, so the full walk is queued to follow it.
 
 **Hard links.** A file with several names is counted once per walk, wherever the walk meets it first, so what a
 directory holding one adds up to depends on the rest of the walk. Such a directory is read in full every time. A
