@@ -172,7 +172,8 @@ Nothing is scanned up front. Opening a folder lists it on the spot, and each sub
 cache file; the ones it has never seen, or not for six hours, are measured in the background, at the lowest CPU
 and disk priority and throttled to a tenth of one core. The first visit to `/` still measures most of the disk
 once. After that, opening a folder is instant, restarts included, and only folders someone opens are measured
-again. **Rescan** re-measures the folders on screen.
+again, and only while someone is looking: re-measuring stops when the last browser leaves. **Rescan** re-measures
+the folders on screen.
 
 ## Updating
 

@@ -55,25 +55,34 @@ var atFDCWD = -100
 // reused buffer, and each is stat'ed relative to its directory's descriptor
 // with the NUL-terminated name straight out of that buffer, so the kernel
 // resolves one path component rather than the whole path from the root.
+// Nothing is kept either: each entry is handed to the caller and forgotten,
+// so a directory of a million files costs no more memory than an empty one.
 type dirReader struct {
-	buf     []byte
-	names   []byte
-	entries []dirEntry
-	st      syscall.Stat_t
+	buf   []byte
+	st    syscall.Stat_t
+	entry dirEntry
+	stats int // entries stat'ed so far, which is most of what a read costs
+
+	// tick, when set, is told about every throttleEvery entries as they are
+	// read, so a walk can pace itself inside one huge directory. An error
+	// from it abandons the read.
+	tick func(entries int) error
 }
 
 func newDirReader() *dirReader { return &dirReader{buf: make([]byte, 32*1024)} }
 
-// read lists one directory. path must be followed by a NUL in its backing
-// array. The result is only valid until the next call.
-func (r *dirReader) read(path []byte, _ bool) ([]dirEntry, int, error) {
+// read lists one directory, calling visit for each folder and regular file in
+// it. The entry and its name are only valid during that call. path must be
+// followed by a NUL in its backing array. A directory that cannot be read
+// fails before anything is visited. The count is of the entries read that
+// tick has not been told about.
+func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error) {
 	fd, err := openDir(path)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer syscall.Close(fd)
 
-	r.entries, r.names = r.entries[:0], r.names[:0]
 	seen := 0
 	for {
 		n, err := syscall.Getdents(fd, r.buf)
@@ -88,7 +97,12 @@ func (r *dirReader) read(path []byte, _ bool) ([]dirEntry, int, error) {
 			if end := indexNUL(name); end >= 0 {
 				name = name[:end]
 			}
-			seen++
+			if seen++; seen == throttleEvery && r.tick != nil {
+				if err := r.tick(seen); err != nil {
+					return 0, err
+				}
+				seen = 0
+			}
 			// d_type comes back with the directory entry, so symlinks,
 			// sockets and devices are rejected without a stat at all.
 			if typ != syscall.DT_DIR && typ != syscall.DT_REG && typ != syscall.DT_UNKNOWN {
@@ -97,29 +111,70 @@ func (r *dirReader) read(path []byte, _ bool) ([]dirEntry, int, error) {
 			if len(name) == 0 || (name[0] == '.' && (len(name) == 1 || (len(name) == 2 && name[1] == '.'))) {
 				continue
 			}
+			r.stats++
 			if statAt(fd, path, name, &r.st) != nil {
 				continue
 			}
-			var e dirEntry
+			// One entry in the reader rather than one per call: handed to
+			// visit, a local would be allocated every time.
+			r.entry = dirEntry{name: name}
 			switch r.st.Mode & syscall.S_IFMT {
 			case syscall.S_IFDIR:
-				e.dir, e.dev = true, uint64(r.st.Dev)
+				r.entry.dir, r.entry.dev = true, uint64(r.st.Dev)
 			case syscall.S_IFREG:
-				e.size = int64(r.st.Blocks) * 512
+				r.entry.size = int64(r.st.Blocks) * 512
 				if r.st.Nlink > 1 {
-					e.key = uint64(r.st.Dev)<<48 | uint64(r.st.Ino)
+					r.entry.key = uint64(r.st.Dev)<<48 | uint64(r.st.Ino)
 				}
 			default:
 				continue
 			}
-			// Copied out because the next getdents call reuses buf.
-			start := len(r.names)
-			r.names = append(r.names, name...)
-			e.name = r.names[start:len(r.names):len(r.names)]
-			r.entries = append(r.entries, e)
+			visit(&r.entry)
 		}
 	}
-	return r.entries, seen, nil
+	return seen, nil
+}
+
+// lookup finds the folder called seg in dir and returns the filesystem it is
+// on. It reads names only: a path through a folder of a million files is
+// resolved without a stat for each of them, and the one entry that matches is
+// stat'ed to check it is a real directory. That stat is also what settles an
+// entry on a filesystem that reports no d_type.
+func (r *dirReader) lookup(dir []byte, seg string) (name string, dev uint64, ok bool) {
+	if seg == "." || seg == ".." {
+		return "", 0, false
+	}
+	fd, err := openDir(dir)
+	if err != nil {
+		return "", 0, false
+	}
+	defer syscall.Close(fd)
+	for {
+		n, err := syscall.Getdents(fd, r.buf)
+		if err != nil || n <= 0 {
+			return "", 0, false
+		}
+		for off := 0; off < n; {
+			reclen := int(*(*uint16)(unsafe.Pointer(&r.buf[off+direntReclen])))
+			typ := r.buf[off+direntType]
+			entry := r.buf[off+direntName : off+reclen]
+			off += reclen
+			if end := indexNUL(entry); end >= 0 {
+				entry = entry[:end]
+			}
+			if string(entry) != seg {
+				continue
+			}
+			if typ != syscall.DT_DIR && typ != syscall.DT_UNKNOWN {
+				return "", 0, false
+			}
+			r.stats++
+			if statAt(fd, dir, entry, &r.st) != nil || r.st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+				return "", 0, false
+			}
+			return seg, uint64(r.st.Dev), true
+		}
+	}
 }
 
 // openDir opens a directory by a path that is followed by a NUL in its
