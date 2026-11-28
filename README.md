@@ -136,7 +136,7 @@ Precedence is: flag, then environment, then file, then the default.
 | `KANSHI_CONFIG` | `--config` | *(see above)* | Path of the settings file |
 | | `--open` | on when double-clicked on Windows | Open the dashboard in the browser at startup |
 | `KANSHI_STORAGE_ROOTS` | | `auto` | Folders in the storage map: `auto`, `path`, or `label=path`, comma-separated. `auto,/srv` adds to the defaults |
-| `KANSHI_STORAGE_EXCLUDE` | | *(none)* | Folders to skip entirely, e.g. `/var/lib/docker` |
+| `KANSHI_STORAGE_EXCLUDE` | | *(none)* | Folders to skip entirely, e.g. `/var/lib/docker,/var/lib/containerd` |
 | `KANSHI_STORAGE_INTERVAL` | | `21600` | Seconds a folder's size is trusted before opening the folder above it measures it again |
 | `KANSHI_STORAGE_MIN_RESCAN` | | `30` | Seconds within which **Rescan** leaves a just-measured folder alone |
 | `KANSHI_STORAGE_CPU` | | `10` | Share of one core, in %, measuring folders may use. `100` = unthrottled |

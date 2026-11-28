@@ -17,6 +17,14 @@
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  // A browser set to block site data throws on the first touch of
+  // localStorage, which would stop the script before it connects. The page
+  // works the same without it, only forgetting its settings.
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* not kept */ } },
+  };
+
   // The server's error text is written for people, so it is passed through.
   async function getJSON(url, init) {
     const res = await fetch(url, init);
@@ -25,20 +33,24 @@
   }
 
   /* ── formatting ─────────────────────────────────────────────────────── */
+  // A value is promoted to the next unit once it would print as 1024, not
+  // once it is exactly 1024, and the digits are chosen from the rounded value
+  // so 99.96 reads 100 rather than 100.0.
+  const ROUNDS_TO_UNIT = KB - 0.5;
   function bytes(n) {
     if (n === null || n === undefined || isNaN(n)) return "—";
     if (n < KB) return n + " B";
     const units = ["KB", "MB", "GB", "TB", "PB"];
     let v = n / KB, i = 0;
-    while (v >= KB && i < units.length - 1) { v /= KB; i++; }
-    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
+    while (v >= ROUNDS_TO_UNIT && i < units.length - 1) { v /= KB; i++; }
+    return (v >= 99.5 ? v.toFixed(0) : v >= 9.95 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
   }
   function shortRate(n) {
     if (!n || n < KB) return "0";
     const units = ["K", "M", "G"];
     let v = n / KB, i = 0;
-    while (v >= KB && i < units.length - 1) { v /= KB; i++; }
-    return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + units[i];
+    while (v >= ROUNDS_TO_UNIT && i < units.length - 1) { v /= KB; i++; }
+    return (v >= 9.95 ? v.toFixed(0) : v.toFixed(1)) + units[i];
   }
   function duration(secs) {
     if (!secs && secs !== 0) return "—";
@@ -47,9 +59,15 @@
     if (h) return h + "h " + m + "m";
     return m + "m";
   }
+  // The server's clock, as far as the last frames showed it. Times in the
+  // timeline and its records are the server's, so measuring them against a
+  // browser clock that is a minute off would cut the newest records off or
+  // leave a gap before "now".
+  let skew = 0;
+  function serverNow() { return Date.now() / 1000 + skew; }
   function ago(ts) {
     if (!ts) return "never";
-    return duration(Math.max(0, Date.now() / 1000 - ts)) + " ago";
+    return duration(Math.max(0, serverNow() - ts)) + " ago";
   }
   function severity(pct, warn, crit) {
     return pct >= (crit || 90) ? "crit" : pct >= (warn || 75) ? "warn" : "ok";
@@ -173,8 +191,10 @@
       // A specific bind address is the authoritative target; a wildcard bind
       // means "wherever you reached this page from".
       const url = "http://" + (bindAddr(p.ip) || hostAddr()) + ":" + pub;
-      const hint = "Open " + url + " — host port " + pub + " → internal port " + priv;
-      parts.push('<a href="' + url + '" target="_blank" rel="noopener noreferrer" title="' + hint +
+      // The address bar is the page's own input, and a hostname can hold
+      // characters that end an attribute, so nothing from it goes in raw.
+      const hint = escapeHtml("Open " + url + " — host port " + pub + " → internal port " + priv);
+      parts.push('<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer" title="' + hint +
         '" aria-label="' + hint + '">' + label + "</a>");
     });
     if (published.length > PORT_LIMIT) {
@@ -202,7 +222,7 @@
 
   // Not a link and not meant to compete with one.
   function quiet(label, hint) {
-    return '<span class="pq"' + (hint ? ' title="' + hint + '"' : "") + ">" + label + "</span>";
+    return '<span class="pq"' + (hint ? ' title="' + escapeHtml(hint) + '"' : "") + ">" + label + "</span>";
   }
 
   // One row per container, kept across ticks and updated in place. A tick
@@ -317,6 +337,7 @@
   let navToken = 0;       // drops a slow response that a newer click overtook
   let navWant = null;     // the folder still loading, so a refresh goes there too
   let hint = "";          // the status last written to #tm-focus
+  let lastDir = null;     // the listing's query and body as last drawn
 
   // #tm-focus also carries hover text, so it is not a live region itself;
   // only a status worth hearing goes to the hidden one beside it.
@@ -331,7 +352,7 @@
   const PAGE = 15, MORE = 25;
   const TILE_MIN_SHARE = 0.005, TILE_MAX = 40;
   let shown = PAGE;
-  let showFiles = localStorage.getItem("kanshi-files") === "1";
+  let showFiles = store.get("kanshi-files") === "1";
 
   function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
   function currentName() {
@@ -386,11 +407,13 @@
   async function navigate(root, path, keepShown, background) {
     const token = ++navToken;
     navWant = { root: root, path: path, keepShown: keepShown };
-    let l;
+    const query = dirQuery(root, path);
+    let l, text;
     try {
-      const res = await fetch("/api/storage/dir?" + dirQuery(root, path));
+      const res = await fetch("/api/storage/dir?" + query);
       if (!res.ok) throw new Error("HTTP " + res.status);
-      l = await res.json();
+      text = await res.text();
+      l = JSON.parse(text);
     } catch (err) {
       if (token === navToken) {
         navWant = null;
@@ -400,6 +423,13 @@
     }
     if (token !== navToken) return;
     navWant = null;
+    // Nothing changed under the folder on screen: redrawing would only throw
+    // away the hover text and the focused tile.
+    if (background && lastDir && lastDir.query === query && lastDir.text === text) {
+      renderMeta();
+      return;
+    }
+    lastDir = { query: query, text: text };
     if (root !== rootIndex) renderRootBar(root);
     rootIndex = root;
     segs = l.path ? l.path.split("/") : [];
@@ -424,9 +454,12 @@
   // way a walk would, so one can never reach outside the roots.
   const PIN_KEY = "kanshi-pins";
   function loadPins() {
-    try { return JSON.parse(localStorage.getItem(PIN_KEY)) || []; } catch (e) { return []; }
+    try {
+      const v = JSON.parse(store.get(PIN_KEY));
+      return Array.isArray(v) ? v : [];
+    } catch (e) { return []; }
   }
-  function savePins() { localStorage.setItem(PIN_KEY, JSON.stringify(pins)); }
+  function savePins() { store.set(PIN_KEY, JSON.stringify(pins)); }
   let pins = loadPins();
 
   // Paths are compared the way the server's filesystem does: Windows ones in
@@ -659,7 +692,7 @@
   }
   function setShowFiles(on) {
     showFiles = on;
-    localStorage.setItem("kanshi-files", on ? "1" : "0");
+    store.set("kanshi-files", on ? "1" : "0");
     renderFilesToggle();
     if (listing) drawView();
   }
@@ -690,7 +723,17 @@
   }
 
   let storageFailed = false;
-  async function loadStorage() {
+  // One load at a time. A frame that shows a new walk stamp while the page's
+  // own load is still out would only send the same two requests again; the
+  // next frame compares against what that load brings and asks if it was not
+  // enough.
+  let storageLoad = null;
+  function loadStorage() {
+    if (!storageLoad) storageLoad = readStorage().finally(() => { storageLoad = null; });
+    return storageLoad;
+  }
+  async function readStorage() {
+    reloadAt = Date.now();
     let snap;
     try { snap = await getJSON("/api/storage"); } catch (err) {
       const msg = "Could not load the storage map: " + err.message;
@@ -699,6 +742,7 @@
       return;
     }
     storage = snap;
+    synced = { at: snap.updated_at, error: snap.error || null };
     $("#pinform-input").placeholder = windowsPaths() ? "C:\\Users\\you\\Downloads" : "/mnt/data/media/movies";
     renderScanStatus();
     if (!snap.roots || !snap.roots.length) {
@@ -707,6 +751,9 @@
     }
     if (rootIndex >= snap.roots.length) { rootIndex = 0; segs = []; }
     renderRootBar(rootIndex);
+    // Hidden since the request went out: listing now would queue walks for
+    // nobody. Coming back to the tab loads it like a fresh page.
+    if (document.hidden) return;
     // Re-read the folder on screen, or the one a click is still opening, so a
     // walk finishing in the background neither kicks the user back to the root
     // nor overtakes their click with the folder they just left.
@@ -716,16 +763,26 @@
 
   // Every live frame carries the walk queue's status, so the progress bar
   // moves without any polling, and the folder on screen is only re-read once
-  // a walk completes.
+  // a walk completes. A queue finishes walks back to back, so those re-reads
+  // are held to one per RELOAD_GAP.
+  const RELOAD_GAP = 2000;
+  let synced = null;      // the walk stamp and error the listing on screen was read at
+  let reloadAt = 0, reloadTimer = null;
+  function reloadStorage() {
+    if (reloadTimer) return;
+    reloadTimer = setTimeout(() => { reloadTimer = null; loadStorage(); },
+      Math.max(0, reloadAt + RELOAD_GAP - Date.now()));
+  }
+
   function onScanStatus(st) {
     if (!storage) {   // the first load is still in flight and will carry this, or it failed
       if (storageFailed) { storageFailed = false; loadStorage(); }
       return;
     }
-    const finished = st.updated_at !== storage.updated_at || (st.error || null) !== (storage.error || null);
-    ["scanning", "current", "queued", "progress", "updated_at", "error"].forEach((k) => { storage[k] = st[k]; });
+    const finished = st.updated_at !== synced.at || (st.error || null) !== synced.error;
+    ["scanning", "current", "queued", "progress", "error"].forEach((k) => { storage[k] = st[k]; });
     renderScanStatus();
-    if (finished) loadStorage();
+    if (finished) reloadStorage();
   }
 
   // Re-walks the subfolders of the folder on screen. The walks run in the
@@ -773,7 +830,7 @@
     points: [],               // [t, cpu%, mem%], oldest first
     at: null,                 // the record on screen, or null when live
   };
-  let lastLive = null, lastLiveStamp = "", tlToken = 0, tlLoad = 0;
+  let lastLive = null, lastLiveStamp = "", tlToken = 0, tlLoad = 0, tlSkew = 0;
 
   function clock(t, withDate) {
     const d = new Date(t * 1000);
@@ -790,7 +847,8 @@
   // quick range clicks cannot leave a different range on screen than the chip.
   async function loadTimeline() {
     const token = ++tlLoad;
-    const to = Math.floor(Date.now() / 1000), from = to - tl.range;
+    tlSkew = skew;
+    const to = Math.floor(serverNow()), from = to - tl.range;
     // About one point per pixel: finer than that is invisible.
     const n = Math.max(60, Math.min(1000, Math.round(tlSvg.getBoundingClientRect().width) || 600));
     let h;
@@ -945,7 +1003,7 @@
 
   function step(dir) {
     if (tl.at !== null) pick(tl.at, dir);
-    else if (dir < 0) pick(Math.floor(Date.now() / 1000) + 1, -1);   // the newest record
+    else if (dir < 0) pick(Math.floor(serverNow()) + 1, -1);   // the newest record
   }
 
   function goLive() {
@@ -1051,7 +1109,7 @@
     (st) => { histInfo = st; loadTimeline(); });
 
   /* ── live stream ────────────────────────────────────────────────────── */
-  let source = null, retry = 1000, retryTimer = null;
+  let source = null, retry = 1000, retryTimer = null, skewSeen = false;
   // A connection can die without onerror (a NAT drops it, a phone wakes from
   // sleep), leaving the page frozen on its last frame. Missing three ticks in
   // a row counts as dead.
@@ -1078,15 +1136,30 @@
     if (document.hidden) return;
     source = new EventSource("/api/stream");
     armStale();
-    source.onopen = () => { retry = 1000; setConn("live", "live"); };
+    skewSeen = false;
+    // Open is not live: a server that went idle sends only a greeting until
+    // its first sample, a second or more later, and the page still shows
+    // whatever it had. The badge and the backoff wait for a frame.
     source.onmessage = (ev) => {
       armStale();
       let payload;
       try { payload = JSON.parse(ev.data); } catch (e) { return; }
+      retry = 1000;
       setConn("live", "live");
       if (payload.vitals || payload.docker) {
         lastLive = payload;
-        lastLiveStamp = "updated " + new Date().toLocaleTimeString();
+        // The frame says when it was sampled; a replayed one is older than
+        // the moment it arrived.
+        const ts = payload.vitals ? payload.vitals.ts : serverNow();
+        if (payload.vitals) {
+          // A replay only ever makes the estimate too low, so the highest one
+          // since this stream opened is the closest.
+          const est = ts - Date.now() / 1000;
+          skew = skewSeen ? Math.max(skew, est) : est;
+          skewSeen = true;
+          if (!$("#timeline").hidden && Math.abs(skew - tlSkew) > 5) loadTimeline();
+        }
+        lastLiveStamp = "updated " + new Date(ts * 1000).toLocaleTimeString();
         // Looking back holds the page on the picked moment; the stream keeps
         // running underneath so going back to live is instant.
         if (tl.at === null) renderFrame(payload, lastLiveStamp);
@@ -1105,11 +1178,15 @@
   // poller goes idle and stops touching /proc and the Docker socket entirely.
   // A phone suspends the page on lock anyway; either way, reconnect and
   // refresh the moment it is visible again.
+  // Handled once per change of state, however many times the event arrives.
+  let tabVisible = !document.hidden;
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) { disconnect(); setConn("down", "paused"); return; }
+    if (document.hidden !== tabVisible) return;
+    tabVisible = !document.hidden;
+    if (!tabVisible) { disconnect(); setConn("down", "paused"); return; }
+    setConn("down", "connecting");
     connect();
-    loadStorage();
-    loadTimeline();
+    loadPage();
   });
 
   /* ── network access ─────────────────────────────────────────────────── */
@@ -1183,17 +1260,26 @@
   loadAccess();
 
   /* ── theme toggle ───────────────────────────────────────────────────── */
-  const saved = localStorage.getItem("kanshi-theme");
+  const saved = store.get("kanshi-theme");
   if (saved) document.documentElement.dataset.theme = saved;
   $("#theme").addEventListener("click", () => {
     const now = document.documentElement.dataset.theme;
     const prefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
     const next = now === "dark" ? "light" : now === "light" ? "dark" : (prefersDark ? "light" : "dark");
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("kanshi-theme", next);
+    store.set("kanshi-theme", next);
   });
 
+  // What a fresh page asks for besides the stream. A tab opened in the
+  // background asks for nothing until it is first shown: listing a folder
+  // queues walks, and nobody is looking at the answer.
+  // A hide and show in quick succession lands here twice before the first
+  // answers, and the second finds the loads still out.
+  let pageLoad = null;
+  function loadPage() {
+    if (!pageLoad) pageLoad = Promise.all([loadStorage(), loadTimeline()]).finally(() => { pageLoad = null; });
+  }
+
   connect();
-  loadStorage();
-  loadTimeline();
+  if (!document.hidden) loadPage();
 })();
