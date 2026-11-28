@@ -91,6 +91,11 @@ type dirReader struct {
 	path16  []uint16
 	names   []byte
 	entries []dirEntry
+
+	// tick, when set, is told about every throttleEvery entries as they are
+	// read, so a walk can pace itself inside one huge directory. An error
+	// from it abandons the read.
+	tick func(entries int) error
 }
 
 func newDirReader() *dirReader {
@@ -123,6 +128,12 @@ func (r *dirReader) read(path []byte, dedupe bool) ([]dirEntry, int, error) {
 			nameLen := int(u32(rec, offNameLength)) / 2
 			name := unsafe.Slice((*uint16)(unsafe.Pointer(&rec[offName])), nameLen)
 			r.add(name, rec, dedupe, &seen)
+			if seen == throttleEvery && r.tick != nil {
+				if err := r.tick(seen); err != nil {
+					return nil, 0, err
+				}
+				seen = 0
+			}
 			if next == 0 {
 				break
 			}

@@ -3,12 +3,14 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -496,6 +498,122 @@ func TestParentKey(t *testing.T) {
 	want := []string{deep, root + "a" + sep + "b:", root + "a", root}
 	if !slices.Equal(got, want) {
 		t.Errorf("ancestors of %s = %q, want %q", deep, got, want)
+	}
+}
+
+// fakeThrottle is a throttle on a clock that only moves when the test, or a
+// pause, moves it.
+func fakeThrottle(percent float64) (th *throttle, work func(cpu, wall time.Duration), pauses *[]time.Duration) {
+	clock, cpu := time.Unix(0, 0), time.Duration(0)
+	pauses = new([]time.Duration)
+	th = newThrottle(percent)
+	th.now = func() time.Time { return clock }
+	th.used = func() time.Duration { return cpu }
+	th.sleep = func(_ context.Context, d time.Duration) error {
+		*pauses = append(*pauses, d)
+		clock = clock.Add(d)
+		return nil
+	}
+	th.mark, th.cpu = clock, cpu
+	work = func(c, wall time.Duration) {
+		cpu += c
+		clock = clock.Add(wall)
+	}
+	return th, work, pauses
+}
+
+func TestThrottleCarriesWhatOnePauseCannotCover(t *testing.T) {
+	th, work, pauses := fakeThrottle(10)
+	ctx := context.Background()
+
+	// A second of CPU in one stretch, at 10%, is owed nine seconds of sleep.
+	// One pause is never longer than throttlePause, so the rest follows.
+	work(time.Second, time.Second)
+	for i := 0; i < 8; i++ {
+		if err := th.wait(ctx, throttleEvery); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := time.Second
+	if want := []time.Duration{2 * s, 2 * s, 2 * s, 2 * s, s}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Stretches too short to be worth a timer add up rather than vanish:
+	// 90 µs of CPU in 100 µs owes 800 µs each time.
+	*pauses = nil
+	for i := 0; i < 5; i++ {
+		work(90*time.Microsecond, 100*time.Microsecond)
+		th.wait(ctx, throttleEvery)
+	}
+	if want := []time.Duration{1600 * time.Microsecond, 1600 * time.Microsecond}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Time spent waiting on the disk pays off what is owed, but is not
+	// banked against later work.
+	*pauses = nil
+	work(time.Millisecond, time.Minute)
+	th.wait(ctx, throttleEvery)
+	work(10*time.Millisecond, 10*time.Millisecond)
+	th.wait(ctx, throttleEvery)
+	if want := []time.Duration{90 * time.Millisecond}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+}
+
+// One directory can be most of a walk, so the throttle has to act inside it
+// and not only once it has all been read.
+func TestAHugeDirectoryIsPacedFromInside(t *testing.T) {
+	dir := t.TempDir()
+	const files = 2*throttleEvery + 500
+	for i := 0; i < files; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rest := 500
+	if runtime.GOOS != "windows" {
+		rest += 2 // "." and ".." are read too
+	}
+
+	rd := newDirReader()
+	var ticks []int
+	rd.tick = func(n int) error {
+		ticks = append(ticks, n)
+		return nil
+	}
+	entries, seen, err := rd.read(cstring(dir), false)
+	if err != nil || len(entries) != files || seen != rest || !slices.Equal(ticks, []int{throttleEvery, throttleEvery}) {
+		t.Errorf("read %d entries, %d left over, ticks %v, err %v; want %d, %d and two ticks of %d",
+			len(entries), seen, ticks, err, files, rest, throttleEvery)
+	}
+
+	// A walk of it sleeps twice on the way through: 5 ms of CPU at 10% is
+	// owed 45 ms each time.
+	th, work, pauses := fakeThrottle(10)
+	w := &walker{maxDepth: 1, progress: new(atomic.Int64), pace: th, rd: rd}
+	used := th.used
+	th.used = func() time.Duration {
+		work(5*time.Millisecond, 5*time.Millisecond)
+		return used()
+	}
+	if _, err := w.walk(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	ms := time.Millisecond
+	if want := []time.Duration{45 * ms, 45 * ms}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Cancelled part-way through, it stops there.
+	ctx, cancel := context.WithCancel(context.Background())
+	th.sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	if tree, err := w.walk(ctx, dir); tree != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("walk = %v, %v, want it cancelled", tree, err)
 	}
 }
 

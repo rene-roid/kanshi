@@ -60,12 +60,18 @@ type dirReader struct {
 	names   []byte
 	entries []dirEntry
 	st      syscall.Stat_t
+
+	// tick, when set, is told about every throttleEvery entries as they are
+	// read, so a walk can pace itself inside one huge directory. An error
+	// from it abandons the read.
+	tick func(entries int) error
 }
 
 func newDirReader() *dirReader { return &dirReader{buf: make([]byte, 32*1024)} }
 
 // read lists one directory. path must be followed by a NUL in its backing
-// array. The result is only valid until the next call.
+// array. The result is only valid until the next call. The count is of the
+// entries read that tick has not been told about.
 func (r *dirReader) read(path []byte, _ bool) ([]dirEntry, int, error) {
 	fd, err := openDir(path)
 	if err != nil {
@@ -88,7 +94,12 @@ func (r *dirReader) read(path []byte, _ bool) ([]dirEntry, int, error) {
 			if end := indexNUL(name); end >= 0 {
 				name = name[:end]
 			}
-			seen++
+			if seen++; seen == throttleEvery && r.tick != nil {
+				if err := r.tick(seen); err != nil {
+					return nil, 0, err
+				}
+				seen = 0
+			}
 			// d_type comes back with the directory entry, so symlinks,
 			// sockets and devices are rejected without a stat at all.
 			if typ != syscall.DT_DIR && typ != syscall.DT_REG && typ != syscall.DT_UNKNOWN {
