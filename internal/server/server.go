@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rene-roid/kanshi/internal/access"
@@ -61,6 +62,9 @@ type Server struct {
 	payload  []byte // latest, already marshalled, for newly connected streams
 	subs     map[chan []byte]struct{}
 	lastSee  time.Time
+
+	// streams counts open /api/stream connections, against maxStreams.
+	streams atomic.Int32
 
 	// wake releases the poller from its idle sleep. Buffered by one so a
 	// signal is never lost and no sender ever blocks.
@@ -290,10 +294,27 @@ func (s *Server) Handler() http.Handler {
 // it the header overhead eats the saving.
 const gzipMin = 1024
 
+// gzipPool serves both plain responses and streams. A writer is ~0.7 MB, so
+// an EventSource reconnecting every few seconds would otherwise make that much
+// garbage each time.
 var gzipPool = sync.Pool{New: func() any {
 	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 	return w
 }}
+
+func getGzip(w io.Writer) *gzip.Writer {
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(w)
+	return gz
+}
+
+// putGzip finishes the stream and pools the writer, pointed at io.Discard so
+// the pool does not keep the last response alive.
+func putGzip(gz *gzip.Writer) {
+	_ = gz.Close()
+	gz.Reset(io.Discard)
+	gzipPool.Put(gz)
+}
 
 func acceptsGzip(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
@@ -314,11 +335,9 @@ func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 		return
 	}
 	h.Set("Content-Encoding", "gzip")
-	gz := gzipPool.Get().(*gzip.Writer)
-	gz.Reset(w)
+	gz := getGzip(w)
 	_, _ = gz.Write(body)
-	_ = gz.Close()
-	gzipPool.Put(gz)
+	putGzip(gz)
 }
 
 func (s *Server) handleVitals(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +421,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, map[string]bool{"ok": true})
 }
 
+// maxStreams bounds open live streams. Each holds a gzip writer and keeps the
+// poller awake, and there is no login, so anyone who can reach the port could
+// otherwise open them until kanshi runs out of memory. A household's phones
+// and tabs come nowhere near it.
+const maxStreams = 32
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	if s.streams.Add(1) > maxStreams {
+		s.streams.Add(-1)
+		http.Error(w, "too many open dashboards; close one and reload", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.streams.Add(-1)
+
 	ch := make(chan []byte, 1)
 	s.mu.Lock()
 	s.subs[ch] = struct{}{}
@@ -429,8 +461,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if acceptsGzip(r) {
 		h.Set("Content-Encoding", "gzip")
 		h.Set("Vary", "Accept-Encoding")
-		gz, _ = gzip.NewWriterLevel(w, gzip.BestSpeed)
-		defer gz.Close()
+		gz = getGzip(w)
+		defer putGzip(gz)
 		out = gz
 	}
 	w.WriteHeader(http.StatusOK)

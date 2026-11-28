@@ -176,7 +176,9 @@ a returning browser downloads nothing but a 304 for the page itself.
 
 Live updates are one Server-Sent Events stream per browser. It is gzip-compressed for the life of the connection:
 consecutive updates are nearly identical and deflate's window reaches back into the previous one, so a ~16 KB update
-costs about 2 KB on the wire — a minute of watching went from 214 KB to 28 KB on the homeserver. The containers table updates rows in place rather than rebuilding itself every
+costs about 2 KB on the wire — a minute of watching went from 214 KB to 28 KB on the homeserver. Each stream's compressor
+is about 0.7 MB, so they are pooled across reconnects, and at most 32 streams are open at once: there is no login,
+and past that a newcomer gets a 503 rather than letting anyone on the network run kanshi out of memory. The containers table updates rows in place rather than rebuilding itself every
 tick, and a background tab drops its stream, which is what lets the server go idle.
 
 ## Permissions
