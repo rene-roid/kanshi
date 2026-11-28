@@ -66,6 +66,11 @@ type Server struct {
 	// streams counts open /api/stream connections, against maxStreams.
 	streams atomic.Int32
 
+	// flight is the sample REST reads are waiting on while the poller is
+	// idle, so a burst of them costs one Docker pass rather than one each.
+	flightMu sync.Mutex
+	flight   *flight
+
 	// wake releases the poller from its idle sleep. Buffered by one so a
 	// signal is never lost and no sender ever blocks.
 	wake chan struct{}
@@ -148,6 +153,39 @@ func (s *Server) sampleOnce(ctx context.Context) Frame {
 	s.latest, s.payload, s.latestAt = frame, payload, time.Now()
 	s.mu.Unlock()
 	return frame
+}
+
+type flight struct {
+	done  chan struct{}
+	frame Frame
+}
+
+// current is the poller's latest frame, or, while it is idle, a sample
+// shared with every other read that asks at the same time.
+func (s *Server) current() Frame {
+	s.mu.RLock()
+	latest := s.latest
+	s.mu.RUnlock()
+	if latest.Vitals != nil {
+		return latest
+	}
+
+	s.flightMu.Lock()
+	if f := s.flight; f != nil {
+		s.flightMu.Unlock()
+		<-f.done
+		return f.frame
+	}
+	f := &flight{done: make(chan struct{})}
+	s.flight = f
+	s.flightMu.Unlock()
+
+	f.frame = s.sampleOnce(s.base)
+	s.flightMu.Lock()
+	s.flight = nil
+	s.flightMu.Unlock()
+	close(f.done)
+	return f.frame
 }
 
 // sampleDocker bounds one Docker pass, so a daemon that accepts connections
@@ -345,24 +383,12 @@ func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 
 func (s *Server) handleVitals(w http.ResponseWriter, r *http.Request) {
 	s.touch()
-	s.mu.RLock()
-	latest := s.latest
-	s.mu.RUnlock()
-	if latest.Vitals == nil {
-		latest = s.sampleOnce(s.base)
-	}
-	writeJSON(w, r, latest.Vitals)
+	writeJSON(w, r, s.current().Vitals)
 }
 
 func (s *Server) handleContainers(w http.ResponseWriter, r *http.Request) {
 	s.touch()
-	s.mu.RLock()
-	latest := s.latest
-	s.mu.RUnlock()
-	if latest.Docker == nil {
-		latest = s.sampleOnce(s.base)
-	}
-	writeJSON(w, r, latest.Docker)
+	writeJSON(w, r, s.current().Docker)
 }
 
 func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
