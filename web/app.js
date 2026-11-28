@@ -191,8 +191,10 @@
       // A specific bind address is the authoritative target; a wildcard bind
       // means "wherever you reached this page from".
       const url = "http://" + (bindAddr(p.ip) || hostAddr()) + ":" + pub;
-      const hint = "Open " + url + " — host port " + pub + " → internal port " + priv;
-      parts.push('<a href="' + url + '" target="_blank" rel="noopener noreferrer" title="' + hint +
+      // The address bar is the page's own input, and a hostname can hold
+      // characters that end an attribute, so nothing from it goes in raw.
+      const hint = escapeHtml("Open " + url + " — host port " + pub + " → internal port " + priv);
+      parts.push('<a href="' + escapeHtml(url) + '" target="_blank" rel="noopener noreferrer" title="' + hint +
         '" aria-label="' + hint + '">' + label + "</a>");
     });
     if (published.length > PORT_LIMIT) {
@@ -220,7 +222,7 @@
 
   // Not a link and not meant to compete with one.
   function quiet(label, hint) {
-    return '<span class="pq"' + (hint ? ' title="' + hint + '"' : "") + ">" + label + "</span>";
+    return '<span class="pq"' + (hint ? ' title="' + escapeHtml(hint) + '"' : "") + ">" + label + "</span>";
   }
 
   // One row per container, kept across ticks and updated in place. A tick
