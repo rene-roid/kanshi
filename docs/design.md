@@ -72,6 +72,15 @@ missing, unreadable or from another version is simply started over. It lives in 
 in the image (a volume, since the root filesystem is read-only), or the systemd unit's `CacheDirectory`. If it
 cannot be written, kanshi logs it and keeps sizes in memory instead.
 
+**What grew.** The question a filling disk asks is where it went recently, not what is big: big and old is usually
+known and fine. So each entry keeps one earlier size beside the current one, and when it was measured, and the
+page shows the difference. A walk that measures a folder again moves the old size into that slot only when it is
+at least an hour older than the new one. Otherwise the slot is kept, so pressing Rescan twice does not turn every
+change into +0. A folder whose entry is dropped (it disappeared, or a walk went deeper than it before) starts with
+nothing to compare against. The total of an open folder is not a walk of its own, so its earlier size is worked
+out from its parts: its size less what its subfolders grew by, as of the oldest of their earlier measurements.
+That is two more numbers an entry, about 16 bytes; a cache file from before decodes with both at zero.
+
 ## Measuring a folder again costs what changed
 
 A folder's size goes stale after `KANSHI_STORAGE_INTERVAL`, and measuring it again used to mean doing all of it
@@ -177,8 +186,8 @@ for a year.
 The three leading numbers are all the timeline draws, so they are read into memory at startup and kept for the
 whole retention window, about 16 bytes a record. A frame is only read back when someone picks a moment, from the
 one file that holds it. Zoomed out past one point per pixel, each point is the busiest record in its stretch:
-averaging would sand off the spike you went looking for. The storage map has no history. Folder sizes are
-measured on demand, not over time.
+averaging would sand off the spike you went looking for. The storage map has no history beyond each folder's one
+earlier size. Folder sizes are measured on demand, not over time.
 
 ## Listening decides who can connect
 

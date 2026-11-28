@@ -19,11 +19,28 @@ import (
 // dropped and rebuilt rather than migrated.
 const cacheVersion = 1
 
-// sized is what the cache knows about one folder.
+// sized is what the cache knows about one folder: its size when it was last
+// measured, and the one before to compare it with, if there was one.
 type sized struct {
 	size       int64
 	unreadable int
 	at         time.Time
+	prev       int64
+	prevAt     time.Time // zero when there is nothing to compare with
+}
+
+// A size measured again sooner than this after the last one is not a new
+// baseline: pressing Rescan twice would otherwise reset every change to +0.
+const minBaseline = time.Hour
+
+// after is s as it replaces old, a measurement of the same folder.
+func (s sized) after(old sized) sized {
+	if s.at.Sub(old.at) >= minBaseline {
+		s.prev, s.prevAt = old.size, old.at
+	} else {
+		s.prev, s.prevAt = old.prev, old.prevAt
+	}
+	return s
 }
 
 // cache holds every folder a walk has sized, grouped by parent so a listing's
@@ -47,10 +64,14 @@ type cacheFile struct {
 	Dirs    map[string]map[string]cacheEntry
 }
 
+// A file written before PrevSize and PrevAt existed decodes with both zero,
+// which reads as nothing to compare with.
 type cacheEntry struct {
 	Size       int64
 	Unreadable int
 	SizedAt    int64 // unix seconds
+	PrevSize   int64
+	PrevAt     int64 // unix seconds, 0 for none
 }
 
 // openCache loads the cache at path, or starts an in-memory one when path is
@@ -74,7 +95,11 @@ func openCache(path string) (*cache, error) {
 			for parent, children := range file.Dirs {
 				m := make(map[string]sized, len(children))
 				for name, e := range children {
-					m[name] = sized{size: e.Size, unreadable: e.Unreadable, at: time.Unix(e.SizedAt, 0)}
+					s := sized{size: e.Size, unreadable: e.Unreadable, at: time.Unix(e.SizedAt, 0)}
+					if e.PrevAt != 0 {
+						s.prev, s.prevAt = e.PrevSize, time.Unix(e.PrevAt, 0)
+					}
+					m[name] = s
 				}
 				c.dirs[parent] = m
 			}
@@ -106,7 +131,11 @@ func (c *cache) save() error {
 	for parent, children := range c.dirs {
 		m := make(map[string]cacheEntry, len(children))
 		for name, s := range children {
-			m[name] = cacheEntry{Size: s.size, Unreadable: s.unreadable, SizedAt: s.at.Unix()}
+			e := cacheEntry{Size: s.size, Unreadable: s.unreadable, SizedAt: s.at.Unix()}
+			if !s.prevAt.IsZero() {
+				e.PrevSize, e.PrevAt = s.prev, s.prevAt.Unix()
+			}
+			m[name] = e
 		}
 		file.Dirs[parent] = m
 	}
@@ -189,21 +218,34 @@ func (c *cache) set(key string, s sized) {
 // Other roots inside key are left alone, since the walk may not have entered
 // them: /mnt/data is its own root, on its own filesystem, under /.
 //
+// A folder the cache had a size for keeps it to compare with, by the rule in
+// sized.after.
+//
 // Nothing is written here. Writing is the whole file every time, and a wide
 // folder finishes thousands of walks in a row.
 func (c *cache) store(key string, t *tree, at time.Time, rootKeys []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.deleteSubtree(key, rootKeys)
 	// Breadth-first order puts every parent before its children, so each
 	// node's key is known by the time its children need it.
 	keys := make([]string, len(t.nodes))
 	keys[0] = key
+	old := make([]sized, len(t.nodes))
+	had := make([]bool, len(t.nodes))
 	for i, n := range t.nodes {
 		for _, ch := range n.children {
 			keys[ch] = joinKey(keys[i], nameKey(t.nodes[ch].name))
 		}
-		c.set(keys[i], sized{size: n.size, unreadable: int(n.unreadable), at: at})
+		parent, name := splitKey(keys[i])
+		old[i], had[i] = c.dirs[parent][name]
+	}
+	c.deleteSubtree(key, rootKeys)
+	for i, n := range t.nodes {
+		s := sized{size: n.size, unreadable: int(n.unreadable), at: at}
+		if had[i] {
+			s = s.after(old[i])
+		}
+		c.set(keys[i], s)
 	}
 }
 

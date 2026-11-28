@@ -65,6 +65,9 @@ type Root struct {
 	// Null until the root has been opened with every folder in it sized.
 	Size       *int64 `json:"size"`
 	Unreadable int    `json:"unreadable"`
+	// What it came to before, and when, if anything was measured before.
+	Prev   *int64   `json:"prev,omitempty"`
+	PrevAt *float64 `json:"prev_at,omitempty"`
 }
 
 // Snapshot is what /api/storage returns. Sep is the separator root names are
@@ -81,6 +84,10 @@ type Entry struct {
 	Size int64  `json:"size"`
 	// Waiting to be walked. Size is 0 until it has been.
 	Pending bool `json:"pending,omitempty"`
+	// The size the measurement before this one found, and when: at least
+	// minBaseline earlier. Omitted for a folder measured only once.
+	Prev   *int64   `json:"prev,omitempty"`
+	PrevAt *float64 `json:"prev_at,omitempty"`
 }
 
 // Listing is one directory: every subfolder, the largest files, and totals
@@ -104,6 +111,11 @@ type Listing struct {
 	Unreadable int `json:"unreadable"`
 	// When the oldest subfolder size shown was measured; null when none is.
 	SizedAt *float64 `json:"sized_at"`
+	// Size less what its subfolders have grown by since they were last
+	// measured before, as of the oldest of those measurements. Omitted
+	// while anything is pending or no subfolder has an earlier size.
+	Prev   *int64   `json:"prev,omitempty"`
+	PrevAt *float64 `json:"prev_at,omitempty"`
 }
 
 /* ── scanner ────────────────────────────────────────────────────────────── */
@@ -223,6 +235,7 @@ func (s *Scanner) Snapshot() Snapshot {
 		root := Root{Name: r.label, Path: r.path}
 		if c, ok := s.cache.get(roots.Key(r.real)); ok {
 			root.Size, root.Unreadable = &c.size, c.unreadable
+			root.Prev, root.PrevAt = c.earlier()
 		}
 		out.Roots = append(out.Roots, root)
 	}
@@ -361,7 +374,8 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 	cached := s.cache.children(dirKey)
 	present := make(map[string]bool, len(o.subdirs))
 	var missing, stale []job
-	var oldest time.Time
+	var oldest, since time.Time
+	var grown int64
 	now := time.Now()
 	for _, name := range o.subdirs {
 		nk := nameKey(name)
@@ -373,7 +387,15 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 			missing = append(missing, s.job(o.dir, name))
 			continue
 		}
-		out.Dirs = append(out.Dirs, Entry{Name: name, Size: c.size})
+		e := Entry{Name: name, Size: c.size}
+		e.Prev, e.PrevAt = c.earlier()
+		if e.Prev != nil {
+			grown += c.size - c.prev
+			if since.IsZero() || c.prevAt.Before(since) {
+				since = c.prevAt
+			}
+		}
+		out.Dirs = append(out.Dirs, e)
 		out.Size += c.size
 		out.Unreadable += c.unreadable
 		if oldest.IsZero() || c.at.Before(oldest) {
@@ -392,12 +414,20 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 
 	s.cache.prune(dirKey, cached, present, s.rootKeys())
 	// Fully sized, this folder's total is now as fresh as its oldest part, and
-	// its parent's listing picks that up from the cache.
+	// its parent's listing picks that up from the cache. What it came to
+	// before is worked out from its parts too, rather than from whatever was
+	// put here last: the page lists a folder again after each subfolder is
+	// measured, so that would be a mix of old and new sizes.
 	if out.Pending == 0 {
 		if oldest.IsZero() {
 			oldest = now
 		}
-		s.cache.put(dirKey, sized{size: out.Size, unreadable: out.Unreadable, at: oldest})
+		total := sized{size: out.Size, unreadable: out.Unreadable, at: oldest}
+		if !since.IsZero() {
+			total.prev, total.prevAt = out.Size-grown, since
+			out.Prev, out.PrevAt = total.earlier()
+		}
+		s.cache.put(dirKey, total)
 	}
 	s.enqueue(missing, true)
 	s.enqueue(stale, false)
@@ -807,6 +837,16 @@ func joinPath(dir, name string) string {
 func cstring(path string) []byte {
 	b := append([]byte(path), 0)
 	return b[:len(path)]
+}
+
+// earlier is the size before this one and when it was measured, for the
+// wire, or nils when there is none.
+func (c sized) earlier() (*int64, *float64) {
+	if c.prevAt.IsZero() {
+		return nil, nil
+	}
+	at := float64(c.prevAt.Unix())
+	return &c.prev, &at
 }
 
 func round1(v float64) float64 {

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"encoding/gob"
 	"errors"
 	"fmt"
 	"os"
@@ -890,5 +891,130 @@ func TestAnUnusableCacheFileStartsEmpty(t *testing.T) {
 	}
 	if matches, _ := filepath.Glob(path + ".*"); len(matches) != 0 {
 		t.Errorf("temporary files left behind: %v", matches)
+	}
+}
+
+// backdate moves every measurement in the cache back by d, as if the walks
+// had happened that long ago.
+func backdate(s *Scanner, d time.Duration) {
+	s.cache.mu.Lock()
+	defer s.cache.mu.Unlock()
+	for _, m := range s.cache.dirs {
+		for name, e := range m {
+			e.at = e.at.Add(-d)
+			if !e.prevAt.IsZero() {
+				e.prevAt = e.prevAt.Add(-d)
+			}
+			m[name] = e
+		}
+	}
+}
+
+func TestAFolderRemembersWhatItWasBefore(t *testing.T) {
+	root := fixture(t)
+	db := filepath.Join(t.TempDir(), "storage.cache")
+	r := roots.NewResolver([]string{root}, "")
+	s := New(testConfig(root, db), r, t.Logf)
+	s.cfg.StorageMinRescan = 0
+	rescan := func() Listing {
+		t.Helper()
+		s.Rescan(0, "")
+		s.drain(context.Background())
+		l, _ := s.List(0, "")
+		return l
+	}
+	entry := func(l Listing, name string) Entry {
+		t.Helper()
+		for _, d := range l.Dirs {
+			if d.Name == name {
+				return d
+			}
+		}
+		t.Fatalf("no %s in %+v", name, l.Dirs)
+		return Entry{}
+	}
+
+	first := list(t, s, 0, "")
+	write(t, filepath.Join(root, "a", "more.bin"), sizeA)
+	// Measured once, and again straight after: nothing to compare with yet.
+	l := rescan()
+	if a := entry(l, "a"); a.Size != 2*sizeA+sizeDeep || a.Prev != nil || a.PrevAt != nil || l.Prev != nil {
+		t.Fatalf("a = %+v, listing prev %v; want 2A+deep and no earlier size", a, l.Prev)
+	}
+
+	backdate(s, 2*time.Hour)
+	before := time.Now().Add(-2 * time.Hour).Unix()
+	write(t, filepath.Join(root, "a", "big.bin"), sizeBig)
+	l = rescan()
+	a := entry(l, "a")
+	if a.Size != 2*sizeA+sizeDeep+sizeBig || a.Prev == nil || *a.Prev != 2*sizeA+sizeDeep {
+		t.Fatalf("two hours on, a = %+v; want %d with %d before", a, 2*sizeA+sizeDeep+sizeBig, 2*sizeA+sizeDeep)
+	}
+	baseline := *a.PrevAt
+	if at := int64(baseline); at < before-5 || at > before+5 {
+		t.Errorf("a's earlier size is dated %d, want about %d", at, before)
+	}
+
+	// Another rescan within the hour keeps that baseline rather than
+	// comparing with a size a minute old.
+	write(t, filepath.Join(root, "nested", "more.bin"), sizeA)
+	l = rescan()
+	a, nested := entry(l, "a"), entry(l, "nested")
+	if *a.Prev != 2*sizeA+sizeDeep || *a.PrevAt != baseline {
+		t.Errorf("a = %+v after a second rescan, want the baseline of two hours ago kept", a)
+	}
+	if nested.Size != sizeNested+sizeA || *nested.Prev != sizeNested {
+		t.Errorf("nested = %+v, want %d with %d before", nested, sizeNested+sizeA, sizeNested)
+	}
+	// The folder's own: everything but what its subfolders grew by.
+	grown := int64(sizeBig + sizeA)
+	if l.Size != first.Size+sizeA+grown || l.Prev == nil || *l.Prev != l.Size-grown || *l.PrevAt != baseline {
+		t.Errorf("listing = %d with prev %v at %v, want prev %d", l.Size, l.Prev, l.PrevAt, l.Size-grown)
+	}
+	if snap := s.Snapshot().Roots[0]; snap.Prev == nil || *snap.Prev != *l.Prev || *snap.PrevAt != *l.PrevAt {
+		t.Errorf("root = %+v, want the listing's %d", snap, *l.Prev)
+	}
+
+	// Both survive a restart.
+	s.Close()
+	s = New(testConfig(root, db), r, t.Logf)
+	defer s.Close()
+	again, _ := s.List(0, "")
+	if a := entry(again, "a"); a.Prev == nil || *a.Prev != 2*sizeA+sizeDeep || *a.PrevAt != baseline {
+		t.Errorf("after a restart a = %+v", a)
+	}
+}
+
+// A cache written before folders kept their earlier size still loads, with
+// nothing to compare against.
+func TestACacheFromBeforeEarlierSizesLoads(t *testing.T) {
+	type oldEntry struct {
+		Size       int64
+		Unreadable int
+		SizedAt    int64
+	}
+	type oldFile struct {
+		Version int
+		Dirs    map[string]map[string]oldEntry
+	}
+	path := filepath.Join(t.TempDir(), "storage.cache")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Add(-time.Hour).Unix()
+	err = gob.NewEncoder(f).Encode(oldFile{Version: cacheVersion, Dirs: map[string]map[string]oldEntry{
+		"/x": {"y": {Size: 4096, Unreadable: 1, SizedAt: at}},
+	}})
+	if f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c, err := openCache(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := c.dirs["/x"]["y"]
+	if !ok || got.size != 4096 || got.unreadable != 1 || got.at.Unix() != at || !got.prevAt.IsZero() {
+		t.Errorf("loaded %+v, %v; want 4096 bytes, one unreadable, nothing before", got, ok)
 	}
 }
