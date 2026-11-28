@@ -2,7 +2,6 @@ package vitals
 
 import (
 	"fmt"
-	"math"
 	"os"
 	"testing"
 	"time"
@@ -68,41 +67,34 @@ func TestPressureIsADeltaOverTheTick(t *testing.T) {
 	defer func(orig string) { pressureDir = orig }(pressureDir)
 	pressureDir = dir
 	r := New(roots.NewResolver([]string{"auto"}, ""))
+	now := time.Now()
 
 	writePressure(t, dir, 1_000_000, 500_000, 100_000, 0, 0)
-	if p := r.pressure(); p != nil {
+	if p := r.pressure(now); p != nil {
 		t.Fatalf("the baseline reported %+v", p)
 	}
 
 	// A second later the kernel's totals have moved by these many microseconds.
-	// The baseline is stepped back after the files are written, so the time
-	// writing them takes is not part of the window.
+	now = now.Add(time.Second)
 	writePressure(t, dir, 1_390_000, 600_000, 150_000, 20_000, 5_000)
-	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
-	p := r.pressure()
+	p := r.pressure(now)
 	if p == nil {
 		t.Fatal("no pressure after a full tick")
 	}
-	want := Pressure{CPU: 39, IO: 10, IOFull: 5, Mem: 2, MemFull: 0.5}
-	got := [5]float64{p.CPU, p.IO, p.IOFull, p.Mem, p.MemFull}
-	for i, w := range [5]float64{want.CPU, want.IO, want.IOFull, want.Mem, want.MemFull} {
-		if math.Abs(got[i]-w) > 0.2 {
-			t.Errorf("pressure = %+v, want %+v", *p, want)
-			break
-		}
+	if want := (Pressure{CPU: 39, IO: 10, IOFull: 5, Mem: 2, MemFull: 0.5}); *p != want {
+		t.Errorf("pressure = %+v, want %+v", *p, want)
 	}
 
 	// A reading moments later has nothing to divide by and repeats the last one.
 	writePressure(t, dir, 9_000_000, 9_000_000, 9_000_000, 9_000_000, 9_000_000)
-	if again := r.pressure(); again != p {
+	if again := r.pressure(now.Add(100 * time.Millisecond)); again != p {
 		t.Errorf("a short window gave %+v, want the held %+v", again, p)
 	}
 
 	// A counter that went backwards (the kernel restarted its books) reads zero
 	// rather than a huge number, and a stall longer than the tick cannot pass 100.
 	writePressure(t, dir, 100, 100, 100, 100, 100)
-	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
-	if p := r.pressure(); p == nil || *p != (Pressure{}) {
+	if p := r.pressure(now.Add(2 * time.Second)); p == nil || *p != (Pressure{}) {
 		t.Errorf("after a counter reset = %+v, want zeros", p)
 	}
 }
@@ -111,7 +103,7 @@ func TestPressureIsNullWithoutKernelSupport(t *testing.T) {
 	defer func(orig string) { pressureDir = orig }(pressureDir)
 	pressureDir = t.TempDir() // no files: a kernel built without PSI, or booted with psi=0
 	r := New(roots.NewResolver([]string{"auto"}, ""))
-	if p := r.pressure(); p != nil {
+	if p := r.pressure(time.Now()); p != nil {
 		t.Fatalf("pressure = %+v on a kernel without it", p)
 	}
 	if r.sys.psi.nextTry.IsZero() {

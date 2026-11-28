@@ -141,7 +141,7 @@ func (r *Reader) Prime() {
 	rate(&r.prevNet, &r.netRate, rx, tx, ok)
 	read, write, ok := r.diskCounters()
 	rate(&r.prevDisk, &r.diskRate, read, write, ok)
-	r.pressure()
+	r.pressure(time.Now())
 }
 
 // Sample takes one full reading of the host.
@@ -158,7 +158,7 @@ func (r *Reader) Sample() Sample {
 	net := rate(&r.prevNet, &r.netRate, rx, tx, netOK)
 	read, write, diskOK := r.diskCounters()
 	disk := rate(&r.prevDisk, &r.diskRate, read, write, diskOK)
-	stall := r.pressure()
+	stall := r.pressure(time.Now())
 
 	var mean float64
 	if len(cores) > 0 {

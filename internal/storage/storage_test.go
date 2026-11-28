@@ -1185,6 +1185,8 @@ func TestTheRefreshTimerRunsForAnEmptyRoom(t *testing.T) {
 	}
 	s.Watching(false)
 	waitFor("q1 to be walked again", func() bool { return time.Since(sizedAt()) < time.Minute })
+	// p1 was queued with it; on a slow machine it can still be waiting.
+	waitFor("the queue to empty", func() bool { st := s.Status(); return !st.Scanning && st.Queued == 0 })
 
 	s.Watching(true)
 	time.Sleep(20 * time.Millisecond) // any tick already under way

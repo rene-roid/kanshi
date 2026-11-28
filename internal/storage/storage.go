@@ -781,8 +781,15 @@ func (s *Scanner) Loop(ctx context.Context) {
 			}
 			continue
 		case now := <-tick:
-			// What it queues wakes the walk.
-			s.refresh(now)
+			// A tick and a viewer coming back can be ready at once, and select
+			// picks either, so the room is checked again here.
+			s.mu.Lock()
+			idle := s.idle
+			s.mu.Unlock()
+			if idle {
+				// What it queues wakes the walk.
+				s.refresh(now)
+			}
 			continue
 		case <-s.wake:
 		}
