@@ -36,8 +36,9 @@ services:
       # the next time the folder around it is opened.
       KANSHI_STORAGE_INTERVAL: "${KANSHI_STORAGE_INTERVAL:-21600}"
       KANSHI_STORAGE_MIN_RESCAN: "${KANSHI_STORAGE_MIN_RESCAN:-30}"
-      # Host paths to skip. /var/lib/docker is ~100k overlay2 files and
-      # dominates the walk time — set it here to trim the walk.
+      # Host paths to skip. Image layers are ~100k small files and dominate
+      # the walk: /var/lib/docker with the overlay2 driver, /var/lib/containerd
+      # with the containerd image store. Listing both is harmless.
       KANSHI_STORAGE_EXCLUDE: "${KANSHI_STORAGE_EXCLUDE:-}"
       # Share of one core, in percent, the walk may average. 100 = unthrottled.
       KANSHI_STORAGE_CPU: "${KANSHI_STORAGE_CPU:-10}"

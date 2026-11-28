@@ -166,7 +166,7 @@ Settings go in a `.env` file in the same folder ([`.env.example`](../.env.exampl
 
 ```ini
 KANSHI_ACCESS=tailscale
-KANSHI_STORAGE_EXCLUDE=/var/lib/docker
+KANSHI_STORAGE_EXCLUDE=/var/lib/docker,/var/lib/containerd
 ```
 
 then `docker compose up -d` again to apply them.
@@ -275,7 +275,10 @@ file already has the capability.
 
 **Folders say "sizing…" for a while the first time.** Each one is measured once, at low priority and
 throttled to a tenth of one core, and then cached; the first visit to `/` measures most of the disk.
-`KANSHI_STORAGE_EXCLUDE=/var/lib/docker` skips the largest pile of small files on a Docker host;
+`KANSHI_STORAGE_EXCLUDE=/var/lib/docker,/var/lib/containerd` skips the largest pile of small files on a
+Docker host. Image layers live in the first with the classic `overlay2` driver and in the second with the
+containerd image store (`docker info` shows
+`driver-type: io.containerd.snapshotter.v1`);
 `KANSHI_STORAGE_CPU=100` removes the throttle.
 
 **Container (Compose) not starting.** `docker ps --filter name=kanshi` and `docker logs --tail=100 kanshi`.
