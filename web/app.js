@@ -17,6 +17,14 @@
     return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  // A browser set to block site data throws on the first touch of
+  // localStorage, which would stop the script before it connects. The page
+  // works the same without it, only forgetting its settings.
+  const store = {
+    get(key) { try { return localStorage.getItem(key); } catch (e) { return null; } },
+    set(key, value) { try { localStorage.setItem(key, value); } catch (e) { /* not kept */ } },
+  };
+
   // The server's error text is written for people, so it is passed through.
   async function getJSON(url, init) {
     const res = await fetch(url, init);
@@ -332,7 +340,7 @@
   const PAGE = 15, MORE = 25;
   const TILE_MIN_SHARE = 0.005, TILE_MAX = 40;
   let shown = PAGE;
-  let showFiles = localStorage.getItem("kanshi-files") === "1";
+  let showFiles = store.get("kanshi-files") === "1";
 
   function plural(n, word) { return n + " " + word + (n === 1 ? "" : "s"); }
   function currentName() {
@@ -434,9 +442,12 @@
   // way a walk would, so one can never reach outside the roots.
   const PIN_KEY = "kanshi-pins";
   function loadPins() {
-    try { return JSON.parse(localStorage.getItem(PIN_KEY)) || []; } catch (e) { return []; }
+    try {
+      const v = JSON.parse(store.get(PIN_KEY));
+      return Array.isArray(v) ? v : [];
+    } catch (e) { return []; }
   }
-  function savePins() { localStorage.setItem(PIN_KEY, JSON.stringify(pins)); }
+  function savePins() { store.set(PIN_KEY, JSON.stringify(pins)); }
   let pins = loadPins();
 
   // Paths are compared the way the server's filesystem does: Windows ones in
@@ -669,7 +680,7 @@
   }
   function setShowFiles(on) {
     showFiles = on;
-    localStorage.setItem("kanshi-files", on ? "1" : "0");
+    store.set("kanshi-files", on ? "1" : "0");
     renderFilesToggle();
     if (listing) drawView();
   }
@@ -1220,14 +1231,14 @@
   loadAccess();
 
   /* ── theme toggle ───────────────────────────────────────────────────── */
-  const saved = localStorage.getItem("kanshi-theme");
+  const saved = store.get("kanshi-theme");
   if (saved) document.documentElement.dataset.theme = saved;
   $("#theme").addEventListener("click", () => {
     const now = document.documentElement.dataset.theme;
     const prefersDark = matchMedia("(prefers-color-scheme: dark)").matches;
     const next = now === "dark" ? "light" : now === "light" ? "dark" : (prefersDark ? "light" : "dark");
     document.documentElement.dataset.theme = next;
-    localStorage.setItem("kanshi-theme", next);
+    store.set("kanshi-theme", next);
   });
 
   // What a fresh page asks for besides the stream. A tab opened in the
