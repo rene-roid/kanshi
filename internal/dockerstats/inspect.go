@@ -7,8 +7,7 @@ import (
 )
 
 // /containers/json says nothing of a container's history: how often it has
-// been restarted, whether the kernel killed it for memory, why it exited, how
-// long its health check has been failing. Only GET /containers/{id}/json has
+// been restarted, whether the kernel killed it for memory, how long its health check has been failing. Only GET /containers/{id}/json has
 // those, one request per container, so asking for all of them every tick would
 // double the calls a sample makes.
 //
@@ -45,7 +44,6 @@ type lifecycle struct {
 	at       time.Time
 	restarts int
 	oom      bool
-	exit     int
 	failing  int
 }
 
@@ -56,7 +54,6 @@ type inspectJSON struct {
 	RestartCount int `json:"RestartCount"`
 	State        struct {
 		OOMKilled bool `json:"OOMKilled"`
-		ExitCode  int  `json:"ExitCode"`
 		Health    *struct {
 			FailingStreak int `json:"FailingStreak"`
 		} `json:"Health"`
@@ -110,7 +107,7 @@ func (c *Client) inspect(ctx context.Context, meta containerMeta, now time.Time)
 	}
 	e := lifecycle{
 		key: keyOf(meta), at: now,
-		restarts: in.RestartCount, oom: in.State.OOMKilled, exit: in.State.ExitCode,
+		restarts: in.RestartCount, oom: in.State.OOMKilled,
 	}
 	if in.State.Health != nil {
 		e.failing = in.State.Health.FailingStreak
@@ -120,19 +117,15 @@ func (c *Client) inspect(ctx context.Context, meta containerMeta, now time.Time)
 	c.mu.Unlock()
 }
 
-// addLifecycle copies the cached inspect into a container row. An exit code
-// only means something for a container that has exited, and a failing streak
-// for one that is unhealthy now, so the listing decides, not the cache.
+// addLifecycle copies the cached inspect into a container row. A failing
+// streak only means something for a container that is unhealthy now, so the
+// listing decides, not the cache.
 func (c *Client) addLifecycle(out *Container, meta containerMeta) {
 	e, ok := c.life[meta.ID]
 	if !ok {
 		return
 	}
 	out.Restarts, out.OOMKilled = e.restarts, e.oom
-	if meta.State == "exited" {
-		code := e.exit
-		out.ExitCode = &code
-	}
 	if out.Health != nil && *out.Health == "unhealthy" {
 		out.Failing = e.failing
 	}

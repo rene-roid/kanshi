@@ -20,7 +20,6 @@ type fakeCtr struct {
 	id, name, state, status string
 	restarts                int
 	oom                     bool
-	exit                    int
 	health                  string // "" for no health check
 	failing                 int
 	checkOutput             string
@@ -55,7 +54,7 @@ func (f *fakeEngine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if c.id != id {
 				continue
 			}
-			state := map[string]any{"Status": c.state, "OOMKilled": c.oom, "ExitCode": c.exit, "Error": "secret-error-text"}
+			state := map[string]any{"Status": c.state, "OOMKilled": c.oom, "Error": "secret-error-text"}
 			if c.health != "" {
 				state["Health"] = map[string]any{"Status": c.health, "FailingStreak": c.failing,
 					"Log": []map[string]any{{"Output": c.checkOutput}}}
@@ -212,29 +211,29 @@ func TestChangedListingInspectsAtOnce(t *testing.T) {
 
 func TestLifecycleFieldsFollowTheListing(t *testing.T) {
 	_, c, clock := engine(t,
-		&fakeCtr{id: "aaaaaaaaaaaaaaaa", name: "crashed", state: "exited", status: "Exited (1) 2 days ago", exit: 1, restarts: 14},
+		&fakeCtr{id: "aaaaaaaaaaaaaaaa", name: "crashed", state: "exited", status: "Exited (1) 2 days ago", restarts: 14},
 		&fakeCtr{id: "bbbbbbbbbbbbbbbb", name: "clean", state: "exited", status: "Exited (0) 2 days ago"},
-		&fakeCtr{id: "cccccccccccccccc", name: "oom", state: "exited", status: "Exited (137) 1 hour ago", exit: 137, oom: true},
+		&fakeCtr{id: "cccccccccccccccc", name: "oom", state: "exited", status: "Exited (137) 1 hour ago", oom: true},
 		&fakeCtr{id: "dddddddddddddddd", name: "sick", state: "running", status: "Up 3 hours (unhealthy)", health: "unhealthy",
-			failing: 6, exit: 3, checkOutput: "curl: (22) https://x.example/hook?token=abc123"},
+			failing: 6, checkOutput: "curl: (22) https://x.example/hook?token=abc123"},
 		&fakeCtr{id: "eeeeeeeeeeeeeeee", name: "fine", state: "running", status: "Up 3 hours (healthy)", health: "healthy", failing: 2},
 	)
 	settle(t, c, clock, 5)
 	r := c.Sample(context.Background())
 
 	crashed := byName(r, "crashed")
-	if crashed.Restarts != 14 || crashed.ExitCode == nil || *crashed.ExitCode != 1 || crashed.OOMKilled || crashed.Failing != 0 {
-		t.Errorf("crashed = restarts %d exit %v oom %v failing %d", crashed.Restarts, crashed.ExitCode, crashed.OOMKilled, crashed.Failing)
+	if crashed.Restarts != 14 || crashed.OOMKilled || crashed.Failing != 0 {
+		t.Errorf("crashed = restarts %d oom %v failing %d", crashed.Restarts, crashed.OOMKilled, crashed.Failing)
 	}
-	if clean := byName(r, "clean"); clean.ExitCode == nil || *clean.ExitCode != 0 {
-		t.Errorf("a clean exit must still report its code of 0, got %v", clean.ExitCode)
+	if clean := byName(r, "clean"); clean.Restarts != 0 || clean.OOMKilled {
+		t.Errorf("clean = %+v", clean)
 	}
-	if oom := byName(r, "oom"); !oom.OOMKilled || oom.ExitCode == nil || *oom.ExitCode != 137 {
+	if oom := byName(r, "oom"); !oom.OOMKilled {
 		t.Errorf("oom = %+v", oom)
 	}
 	sick := byName(r, "sick")
-	if sick.Failing != 6 || sick.ExitCode != nil {
-		t.Errorf("sick: failing %d (want 6), exit code %v (want none: it is running)", sick.Failing, sick.ExitCode)
+	if sick.Failing != 6 {
+		t.Errorf("sick: failing %d, want 6", sick.Failing)
 	}
 	if fine := byName(r, "fine"); fine.Failing != 0 {
 		t.Errorf("a healthy container reports %d failing checks", fine.Failing)
@@ -259,7 +258,7 @@ func TestLifecycleFieldsFollowTheListing(t *testing.T) {
 			plain = ct
 		}
 	}
-	for _, k := range []string{"restarts", "oom_killed", "exit_code", "failing"} {
+	for _, k := range []string{"restarts", "oom_killed", "failing"} {
 		if _, ok := plain[k]; ok {
 			t.Errorf("a healthy container carries %q", k)
 		}
@@ -267,10 +266,10 @@ func TestLifecycleFieldsFollowTheListing(t *testing.T) {
 }
 
 // A container that is removed takes its entry with it; one that is merely
-// stopped keeps it, since the exit code is all there is to show for it.
+// stopped keeps it, since its restarts and OOM flag still say something.
 func TestVanishedContainerLeavesTheCache(t *testing.T) {
 	gone := &fakeCtr{id: "aaaaaaaaaaaaaaaa", name: "gone", state: "running", status: "Up 1 hour"}
-	stopped := &fakeCtr{id: "bbbbbbbbbbbbbbbb", name: "stopped", state: "running", status: "Up 1 hour"}
+	stopped := &fakeCtr{id: "bbbbbbbbbbbbbbbb", name: "stopped", state: "running", status: "Up 1 hour", restarts: 3}
 	f, c, clock := engine(t, gone, stopped)
 	settle(t, c, clock, 2)
 	if len(c.life) != 2 {
@@ -278,7 +277,7 @@ func TestVanishedContainerLeavesTheCache(t *testing.T) {
 	}
 
 	*clock = clock.Add(5 * time.Second)
-	stopped.state, stopped.status, stopped.exit = "exited", "Exited (2) 1 second ago", 2
+	stopped.state, stopped.status = "exited", "Exited (2) 1 second ago"
 	f.mu.Lock()
 	f.ctrs = f.ctrs[1:]
 	f.mu.Unlock()
@@ -286,11 +285,11 @@ func TestVanishedContainerLeavesTheCache(t *testing.T) {
 	if _, ok := c.life[gone.id]; ok {
 		t.Error("the removed container is still cached")
 	}
-	if e, ok := c.life[stopped.id]; !ok || e.exit != 2 {
+	if e, ok := c.life[stopped.id]; !ok || e.restarts != 3 {
 		t.Errorf("the stopped container's entry = %+v, %v", e, ok)
 	}
-	if got := byName(r, "stopped").ExitCode; got == nil || *got != 2 {
-		t.Errorf("stopped exit code = %v, want 2", got)
+	if got := byName(r, "stopped").Restarts; got != 3 {
+		t.Errorf("stopped restarts = %d, want 3", got)
 	}
 
 	// An exited container is inspected once, not once a minute.

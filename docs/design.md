@@ -146,7 +146,7 @@ answer. A container whose own stats call fails stays in the table with its figur
 
 The container listing has no memory: a service that crash-looped forty times overnight but has been "Up 20
 minutes" since looks perfectly healthy, and a container that ran out of memory looks like any other exit. The
-restart count, the OOM flag, the exit code and how long a health check has been failing are only in
+restart count, the OOM flag and how long a health check has been failing are only in
 `GET /containers/{id}/json`, one request per container. Asking for 31 of them every tick would double the
 calls a sample makes, so each answer is kept by container ID and refreshed on a stagger:
 
@@ -159,8 +159,8 @@ calls a sample makes, so each answer is kept by container ID and refreshed on a 
 - **Through the same concurrency limit and inside the same per-tick timeout** as the stats calls. An inspect
   that fails or misses the tick leaves the previous answer in place and is tried again on the next one.
 
-An entry goes when its container leaves the listing, not when it stops, since the exit code is what a stopped
-container has to show. Nothing runs while nobody is watching, because all of it happens inside a tick.
+An entry goes when its container leaves the listing, not when it stops, since a stopped container's restarts
+and OOM flag still say something. The exit code is not shown: Docker's own status already reads "Exited (137)". Nothing runs while nobody is watching, because all of it happens inside a tick.
 
 Only numbers and flags are read. The health check's own output and the daemon's error text are not decoded at
 all: there is no login, and a check that curls a URL can print one with a token in it.

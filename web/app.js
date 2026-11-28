@@ -268,7 +268,6 @@
       out.push(badge("↻ " + c.restarts, c.restarts === 1 ? "restarted once" : "restarted " + c.restarts + " times", false));
     }
     if (c.oom_killed) out.push(badge("out of memory", "Last stopped because it ran out of memory", true));
-    if (c.state === "exited" && c.exit_code) out.push(badge("exit " + c.exit_code, "Exited with code " + c.exit_code, true));
     if (c.health === "unhealthy" && c.failing > 0) {
       out.push(badge("failing " + c.failing + "×", "The health check has failed " + c.failing + " times in a row", true));
     }

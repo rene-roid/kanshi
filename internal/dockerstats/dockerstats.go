@@ -197,11 +197,9 @@ type Container struct {
 	Ports      []Port  `json:"ports"`
 
 	// From the inspect cache, so they can trail the listing by up to a minute.
-	// ExitCode is set only for an exited container and Failing only for an
-	// unhealthy one.
+	// Failing is set only for an unhealthy container.
 	Restarts  int  `json:"restarts,omitempty"`
 	OOMKilled bool `json:"oom_killed,omitempty"`
-	ExitCode  *int `json:"exit_code,omitempty"`
 	Failing   int  `json:"failing,omitempty"`
 }
 
