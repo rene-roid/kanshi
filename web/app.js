@@ -33,20 +33,24 @@
   }
 
   /* ── formatting ─────────────────────────────────────────────────────── */
+  // A value is promoted to the next unit once it would print as 1024, not
+  // once it is exactly 1024, and the digits are chosen from the rounded value
+  // so 99.96 reads 100 rather than 100.0.
+  const ROUNDS_TO_UNIT = KB - 0.5;
   function bytes(n) {
     if (n === null || n === undefined || isNaN(n)) return "—";
     if (n < KB) return n + " B";
     const units = ["KB", "MB", "GB", "TB", "PB"];
     let v = n / KB, i = 0;
-    while (v >= KB && i < units.length - 1) { v /= KB; i++; }
-    return (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
+    while (v >= ROUNDS_TO_UNIT && i < units.length - 1) { v /= KB; i++; }
+    return (v >= 99.5 ? v.toFixed(0) : v >= 9.95 ? v.toFixed(1) : v.toFixed(2)) + " " + units[i];
   }
   function shortRate(n) {
     if (!n || n < KB) return "0";
     const units = ["K", "M", "G"];
     let v = n / KB, i = 0;
-    while (v >= KB && i < units.length - 1) { v /= KB; i++; }
-    return (v >= 10 ? v.toFixed(0) : v.toFixed(1)) + units[i];
+    while (v >= ROUNDS_TO_UNIT && i < units.length - 1) { v /= KB; i++; }
+    return (v >= 9.95 ? v.toFixed(0) : v.toFixed(1)) + units[i];
   }
   function duration(secs) {
     if (!secs && secs !== 0) return "—";
