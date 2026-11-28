@@ -72,6 +72,84 @@ missing, unreadable or from another version is simply started over. It lives in 
 in the image (a volume, since the root filesystem is read-only), or the systemd unit's `CacheDirectory`. If it
 cannot be written, kanshi logs it and keeps sizes in memory instead.
 
+## Measuring a folder again costs what changed
+
+A folder's size goes stale after `KANSHI_STORAGE_INTERVAL`, and measuring it again used to mean doing all of it
+again. Almost all of that is one `fstatat` per file, 65 to 74% of a walk's CPU, made only to read a size that has
+nearly always stayed the same. On the homeserver one refresh of `/` cost 81 CPU-seconds and 7.5 GB of metadata
+read from disk.
+
+So on Linux a walk leaves an index of the folder behind, and the next walk of that folder starts from it. The
+index has one record per directory under the folder, at any depth: its inode, its ctime, and what the files
+directly inside it added up to. A directory's ctime moves whenever something is created in it, deleted from it or
+renamed in it, and unlike mtime it cannot be set back (`rsync -a` and `tar` restore mtimes). A directory with the
+inode and ctime it had last time therefore holds the same files, and their total is taken from the record. Only
+its subfolders are stat'ed, to make the same check on each of them. A directory with no subfolders is not even
+opened. One that changed, or that the index has never seen, is read in full exactly as before, and what comes out
+is the tree a full walk would have built. Records carry no names: they are found by inode, so a folder that is
+renamed or moved, with everything under it, keeps them.
+
+Measured in a container with the production limits (one CPU, 96 MB), unthrottled:
+
+| | Full walk | From the index |
+|---|---|---|
+| `/usr`, 21,000 directories and 151,000 files | 1.9 to 2.9 s of CPU, 125 to 173 MB read | 0.4 s, 10 MB |
+| `/var/lib/containerd`, 366,000 directories and 3.0 million files | 102 to 120 s, 17 to 19 GB | 65 s, 13.6 GB |
+
+`/usr` is the ordinary case: 172,000 stats become 22,000. The image store is the bad one, and the reason is hard
+links, below. Both rows are slower than they would be with memory to spare, because 96 MB cannot hold the inodes
+and every stat goes back to the disk. With 1 GB the same two walks of `/usr` take 0.9 s and 0.17 s.
+
+**What it cannot see.** Writing into a file that already exists (appending to a log, a database updating its
+pages, a download filling a preallocated file) changes nothing about the directory the file is in. Three things
+cover that, in order:
+
+- Files written in the 48 hours before a walk, and files of 1 GiB or more, are listed in the index by name and
+  stat'ed again on every walk. That is where in-place writes nearly always land: the log being written, the
+  database, the disk image, the download.
+- A directory with more than 32 such files gets no list. It is simply read in full every time.
+- 24 hours after a folder's last full walk, the next walk of it is a full one again and the index is rebuilt.
+
+What is left is this: a file smaller than 1 GiB that nobody had written to for two days, and that is then written
+in place, is counted at its old size until the next full walk of the folder it is in. That can be up to 24 hours,
+and longer if nobody opens the storage map, since nothing is measured for an empty room. **Rescan** does not
+shorten it: a rescan walks from the index too.
+
+**Hard links.** A file with several names is counted once per walk, wherever the walk meets it first, so what a
+directory holding one adds up to depends on the rest of the walk. Such a directory is read in full every time. A
+second name given to an old file is the awkward case: nothing changes in the directory that already counted it.
+The file's own ctime shows it, so when a walk finds a hard-linked file that changed since the last walk and has
+not come across every one of its names in directories it read, it throws the result away and walks the folder in
+full. That costs one full walk the first time a walk meets, say, a film that was hard-linked out of a downloads
+folder it does not cover.
+
+This is what holds the image store back. Its layers are full of `node_modules` trees whose files are hard links
+into a package manager's cache in the same layer: 907,000 files in 55,000 of the 366,000 directories, each read in
+full on every walk. They are 1.28 of the 3.36 million stats a full walk makes, and the index saves only the rest.
+Doing better means remembering each hard-linked file rather than each directory, about a million entries here.
+
+**Timestamps that are too fresh.** ext4 with small inodes keeps whole seconds. A directory changed twice within a
+second, with a walk in between, would look unchanged. A record made within two seconds of its directory's ctime is
+therefore not trusted, and that directory is read once more next time. A directory the walk cannot enter is
+tried again every time as well, and counted as unreadable every time it still refuses.
+
+**Only where ctime can be trusted.** ext2/3/4, XFS, Btrfs, F2FS and tmpfs, checked once per walk with `statfs`.
+FAT and exFAT may not keep directory times at all, a network or FUSE mount is some server's word, and overlayfs
+can hand a directory a new inode, so on anything else every walk is a full one, as before. So is every walk on
+Windows, where there was little to gain: its directory reader already gets sizes in the same batch as the names,
+with no call per file.
+
+**Where it lives.** One file per walked folder in `storage.cache.idx/`, beside the cache file, named by a hash of
+the folder's path. It is a plain binary file, 25 bytes a directory plus the names of the listed files, with a
+checksum, written to a temporary file and renamed. A file that is damaged, cut short, from another version or
+from another filesystem is ignored, and the walk is a full one. A walk of a folder removes the index files of the
+folders inside it, and files too old to be used are cleared out as others are written. The index is read when a
+walk starts and dropped when it ends, so kanshi's memory at rest is what it was. While a walk runs it holds 32
+bytes a directory: 12 MB for the image store, where kanshi's own memory peaked at 51 MB against 41 MB for a full
+walk, and under 1 MB for `/usr`. The files are 9.9 MB and 0.5 MB. With the cache in memory there is no index and
+every walk is full. If the index cannot be written, that is logged once and the walk
+still counts.
+
 ## History is a line per record, in hourly files
 
 With history on, kanshi records what the processor, memory and container cards show every

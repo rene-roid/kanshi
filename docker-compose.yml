@@ -64,8 +64,8 @@ services:
       # The whole host, read-only. rslave lets a drive mounted under /mnt after
       # the container started show up here too, without a restart.
       - /:/hostfs:ro,rslave
-      # The folder size cache, so a restart or an update does not walk the
-      # disk again, and the history when it is on.
+      # The folder size cache and its index, so a restart or an update does
+      # not walk the disk again, and the history when it is on.
       - kanshi-data:/data
 
     read_only: true

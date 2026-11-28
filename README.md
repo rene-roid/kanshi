@@ -141,7 +141,7 @@ Precedence is: flag, then environment, then file, then the default.
 | `KANSHI_STORAGE_MIN_RESCAN` | | `30` | Seconds within which **Rescan** leaves a just-measured folder alone |
 | `KANSHI_STORAGE_CPU` | | `10` | Share of one core, in %, measuring folders may use. `100` = unthrottled |
 | `KANSHI_TREE_DEPTH` | | `4` | Folder levels remembered from each measurement; deeper folders are measured when you open them |
-| `KANSHI_STORAGE_CACHE` | | `~/.cache/kanshi/storage.cache`, `%LocalAppData%\kanshi\storage.cache`; `/data/storage.cache` in the image | Where folder sizes are cached, so a restart does not measure them again |
+| `KANSHI_STORAGE_CACHE` | | `~/.cache/kanshi/storage.cache`, `%LocalAppData%\kanshi\storage.cache`; `/data/storage.cache` in the image | Where folder sizes are cached, so a restart does not measure them again. On Linux the `storage.cache.idx` folder beside it remembers every directory measured, so measuring a folder again only reads the ones that changed |
 | `KANSHI_HISTORY_DAYS` | | `0` (off) | Days of CPU, memory and container stats to keep, so the page can scroll back through them. Recording samples whether or not anyone is watching. The **History** button on the dashboard turns it on and off, from this computer only |
 | `KANSHI_HISTORY_INTERVAL` | | `30` | Seconds between history records |
 | `KANSHI_HISTORY_DIR` | | `~/.cache/kanshi/history`, `%LocalAppData%\kanshi\history`; `/data/history` in the image | Where history is kept |
