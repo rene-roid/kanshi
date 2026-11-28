@@ -183,7 +183,7 @@ then `docker compose up -d` again to apply them.
 | `read_only`, `cap_drop: ALL`, `no-new-privileges` | Nothing else |
 | `cpus: 1.0`, `mem_limit: 96m` | A ceiling; normal use is a fraction of this |
 
-Pin a version with `KANSHI_VERSION=0.4.0` in `.env`; the default is `latest`.
+Pin a version with `KANSHI_VERSION=0.5.0` in `.env`; the default is `latest`.
 
 To build the image from a checkout instead of pulling it: `docker compose up -d --build`.
 
