@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -170,5 +171,33 @@ func TestNumbersOutOfRangeFallBack(t *testing.T) {
 			}
 		}
 		t.Setenv(c.key, "")
+	}
+}
+
+func TestSaveValueKeepsTheFileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows has no permission bits to keep")
+	}
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o664} {
+		path := filepath.Join(t.TempDir(), FileName)
+		if err := os.WriteFile(path, []byte("KANSHI_ACCESS=local\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil { // past the umask
+			t.Fatal(err)
+		}
+		if err := SaveValue(path, "KANSHI_ACCESS", "lan"); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != mode {
+			t.Errorf("a %v file is %v after saving", mode, got)
+		}
+		if values, _ := ReadFile(path); values["KANSHI_ACCESS"] != "lan" {
+			t.Errorf("saved %v", values)
+		}
 	}
 }

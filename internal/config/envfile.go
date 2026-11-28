@@ -135,6 +135,14 @@ func SaveValue(path, key, value string) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	// A temporary file is private to its owner. The file it replaces may be
+	// someone's bind-mounted .env, which they still need to read.
+	if info, err := os.Stat(path); err == nil {
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
 		tmp.Close()
 		return err
