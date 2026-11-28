@@ -453,6 +453,131 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	}
 }
 
+func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	j := func(p string) job {
+		p = filepath.Join(string(filepath.Separator), filepath.FromSlash(p))
+		return job{path: p, key: roots.Key(p)}
+	}
+	queue := func() []string {
+		var out []string
+		for _, q := range s.queue {
+			out = append(out, filepath.ToSlash(q.path[1:]))
+		}
+		return out
+	}
+
+	s.enqueue([]job{j("old/a"), j("old/b"), j("both"), j("new/b")}, false)
+	// A missing folder inside one queued as stale: that walk is now waited for.
+	s.enqueue([]job{j("new/a"), j("both/inner")}, true)
+	// A stale folder that replaces a missing one inside it is waited for too.
+	s.enqueue([]job{j("new")}, false)
+	if got, want := queue(), []string{"both", "old/a", "old/b", "new"}; !slices.Equal(got, want) {
+		t.Fatalf("queue = %v, want %v", got, want)
+	}
+	s.DropStale()
+	if got, want := queue(), []string{"both", "new"}; !slices.Equal(got, want) {
+		t.Errorf("queue after DropStale = %v, want %v", got, want)
+	}
+	if st := s.Status(); st.Queued != 2 || len(s.queued) != 2 {
+		t.Errorf("status = %+v with %d keys, want 2 queued", st, len(s.queued))
+	}
+	// What was dropped can be queued again.
+	s.enqueue([]job{j("old/a")}, false)
+	if got, want := queue(), []string{"both", "new", "old/a"}; !slices.Equal(got, want) {
+		t.Errorf("queue = %v, want %v", got, want)
+	}
+
+	// A running refresh is stopped, and no longer stands in for the folders
+	// inside it...
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run")}, false)
+	if cur, _ := s.next(); cur.path != j("run").path || cur.urgent {
+		t.Fatalf("walking %+v, want run as a refresh", cur)
+	}
+	s.DropStale()
+	s.enqueue([]job{j("run/inner")}, true)
+	if got, want := queue(), []string{"run/inner"}; !s.stopped || !slices.Equal(got, want) {
+		t.Errorf("stopped = %v, queue = %v; want run stopped and %v queued", s.stopped, got, want)
+	}
+	// ...unless a listing started waiting on it first.
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run")}, false)
+	s.next()
+	s.enqueue([]job{j("run/inner")}, true)
+	s.DropStale()
+	if st := s.Status(); s.stopped || st.Queued != 0 || !st.Scanning {
+		t.Errorf("stopped = %v, status = %+v; want run to carry on alone", s.stopped, st)
+	}
+}
+
+// A refresh that is under way when the last viewer leaves stops where it is,
+// and none of it reaches the cache.
+func TestDropStaleStopsARunningRefresh(t *testing.T) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	write(t, filepath.Join(root, "wide", "data.bin"), sizeA)
+	for i := 0; i < throttleEvery+100; i++ {
+		if err := os.WriteFile(filepath.Join(root, "wide", fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := scanner(t, root, root)
+	wide := list(t, s, 0, "").Dirs[0]
+	if wide.Name != "wide" || wide.Size != sizeA {
+		t.Fatalf("wide = %+v, want it sized at %d", wide, sizeA)
+	}
+	sizedAt := *s.Status().UpdatedAt
+	write(t, filepath.Join(root, "wide", "more.bin"), sizeBig)
+
+	// The walker checks its CPU use part-way through the folder, which here
+	// is the moment the last viewer leaves.
+	leaves := 0
+	walkWide := func() {
+		t.Helper()
+		j, ok := s.next()
+		if !ok {
+			t.Fatal("nothing queued")
+		}
+		w := s.newWalker()
+		th, _, _ := fakeThrottle(10)
+		used := th.used
+		th.used = func() time.Duration {
+			leaves++
+			s.DropStale()
+			return used()
+		}
+		w.pace = th
+		s.walkOne(context.Background(), w, j)
+	}
+
+	s.cfg.StorageInterval = time.Nanosecond
+	if l, _ := s.List(0, ""); l.Pending != 0 || s.Status().Queued != 1 {
+		t.Fatalf("listing = %+v, status = %+v; want wide queued as stale", l, s.Status())
+	}
+	s.cfg.StorageInterval = time.Hour
+	walkWide()
+	if done := s.progressDone.Load(); leaves != 1 || done != 0 {
+		t.Errorf("the walk checked in %d times and counted %d bytes, want it stopped inside the folder", leaves, done)
+	}
+	if st := s.Status(); st.Scanning || st.Queued != 0 || *st.UpdatedAt != sizedAt {
+		t.Errorf("status = %+v, want nothing running and nothing new recorded", st)
+	}
+	if l, _ := s.List(0, ""); l.Dirs[0].Size != sizeA {
+		t.Errorf("wide = %d after a dropped refresh, want the old %d", l.Dirs[0].Size, sizeA)
+	}
+
+	// The same walk asked for by hand runs to the end.
+	s.cfg.StorageMinRescan = 0
+	s.Rescan(0, "")
+	walkWide()
+	if l, _ := s.List(0, ""); l.Dirs[0].Size != sizeA+sizeBig || leaves != 2 {
+		t.Errorf("wide = %d after %d checks, want %d after 2", l.Dirs[0].Size, leaves, sizeA+sizeBig)
+	}
+}
+
 // A folder with tens of thousands of subfolders queues them all at once, and
 // queues them again every time the page re-reads it. Both happen under the
 // lock Status takes on every live frame.

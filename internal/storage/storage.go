@@ -110,6 +110,10 @@ type job struct {
 	path  string // as read, links resolved
 	key   string // roots.Key(path), the cache key
 	label string // as the host knows it
+	// Someone is waiting for this size: the folder has none yet, or a rescan
+	// was asked for. A walk that only refreshes an old size is not urgent,
+	// and is given up once nobody is watching.
+	urgent bool
 }
 
 // Scanner answers listings from the disk and the cache, and walks folders
@@ -124,8 +128,12 @@ type Scanner struct {
 	queue []job // most urgent first
 	// The keys in queue, so whether a folder is covered by something queued
 	// is a lookup per ancestor rather than a pass over the queue.
-	queued    map[string]struct{}
-	current   *job
+	queued  map[string]struct{}
+	current *job
+	// stop abandons the current walk. stopped says DropStale has: the walk
+	// records nothing, and covers nothing from then on.
+	stop      context.CancelFunc
+	stopped   bool
 	updatedAt *float64
 	err       *string
 
@@ -417,6 +425,9 @@ func (s *Scanner) job(dir, name string) job {
 // dropped in its favour. Urgent jobs, the ones a listing is waiting on, go to
 // the front, and so does a queued folder that already covers one.
 //
+// Urgency follows whatever ends up doing the work: the walk already running,
+// a queued folder that moves up, or a new folder that replaces urgent ones.
+//
 // A folder with twenty thousand subfolders queues them all in one call, under
 // the lock every live frame takes, so each job costs a few map lookups (its
 // ancestors against the queued keys) and the queue is rebuilt once per call.
@@ -426,7 +437,7 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	}
 	s.mu.Lock()
 	currentKey := ""
-	if s.current != nil {
+	if s.current != nil && !s.stopped {
 		currentKey = s.current.key
 	}
 	// What this call puts in the queue, in the order given. A folder that was
@@ -446,12 +457,17 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 			cover, covered = parentKey(cover)
 		}
 		if !covered {
+			j.urgent = urgent
 			s.queued[j.key] = struct{}{}
 			added[j.key] = struct{}{}
 			batch = append(batch, j)
 			continue
 		}
-		if !urgent || cover == currentKey {
+		if !urgent {
+			continue
+		}
+		if cover == currentKey {
+			s.current.urgent = true
 			continue
 		}
 		_, isNew := added[cover]
@@ -466,20 +482,30 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	}
 
 	// A walk of a new folder makes the ones inside it redundant, queued
-	// before or in this same call.
-	redundant := func(key string) bool {
+	// before or in this same call. outer finds the new folder that key is
+	// inside and no other new folder contains.
+	outer := func(key string) (string, bool) {
+		found := ""
 		for key, ok := parentKey(key); ok; key, ok = parentKey(key) {
 			if _, in := added[key]; in {
-				return true
+				found = key
 			}
 		}
-		return false
+		return found, found != ""
 	}
+	var waitedFor map[string]struct{}
 	kept := s.queue[:0]
 	for _, q := range s.queue {
-		if redundant(q.key) {
+		if by, ok := outer(q.key); ok {
 			delete(s.queued, q.key)
+			if q.urgent {
+				if waitedFor == nil {
+					waitedFor = map[string]struct{}{}
+				}
+				waitedFor[by] = struct{}{}
+			}
 		} else if i, ok := moved[q.key]; ok {
+			q.urgent = true
 			batch[i] = q
 		} else {
 			kept = append(kept, q)
@@ -487,9 +513,13 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	}
 	fresh := batch[:0]
 	for _, j := range batch {
-		if _, isNew := added[j.key]; isNew && redundant(j.key) {
+		_, isNew := added[j.key]
+		if _, inside := outer(j.key); isNew && inside {
 			delete(s.queued, j.key)
 		} else if _, still := s.queued[j.key]; still {
+			if _, ok := waitedFor[j.key]; ok {
+				j.urgent = true
+			}
 			fresh = append(fresh, j)
 		}
 	}
@@ -502,6 +532,36 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	select {
 	case s.wake <- struct{}{}:
 	default: // already pending
+	}
+}
+
+// DropStale gives up on the walks nobody is waiting for: the ones that would
+// only refresh a size that is already shown. The server calls it when the
+// last browser has gone. Left alone, a page opened for ten seconds after six
+// hours away would have every top-level folder walked again, at full
+// throttle share, for an empty room.
+//
+// A stale walk already running is stopped and records nothing, so what the
+// cache holds for that folder stays whole and is found stale again next time.
+// Folders with no size yet, and rescans somebody asked for, carry on.
+func (s *Scanner) DropStale() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.queue[:0]
+	for _, q := range s.queue {
+		if q.urgent {
+			kept = append(kept, q)
+		} else {
+			delete(s.queued, q.key)
+		}
+	}
+	clear(s.queue[len(kept):])
+	s.queue = kept
+	if s.current != nil && !s.current.urgent && !s.stopped {
+		s.stopped = true
+		if s.stop != nil {
+			s.stop()
+		}
 	}
 }
 
@@ -540,7 +600,7 @@ func (s *Scanner) next() (job, bool) {
 	}
 	s.progressTotal.Store(total)
 	s.progressDone.Store(0)
-	s.current = &j
+	s.current, s.stop, s.stopped = &j, nil, false
 	return j, true
 }
 
@@ -622,10 +682,27 @@ func (s *Scanner) save() {
 
 func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 	started := time.Now()
-	t, err := w.walk(ctx, j.path)
+	walking, stop := context.WithCancel(ctx)
+	defer stop()
+	s.mu.Lock()
+	if s.stop = stop; s.stopped {
+		stop()
+	}
+	s.mu.Unlock()
+	t, err := w.walk(walking, j.path)
 	if ctx.Err() != nil {
 		return
 	}
+	s.mu.Lock()
+	s.stop = nil
+	if s.stopped {
+		// DropStale got here first. Whatever came of the walk is not kept:
+		// listings have been queueing folders inside it since.
+		s.current, s.stopped = nil, false
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	if err != nil {
 		// Gone, or not a directory any more. Recording it as an empty,
 		// unreadable folder keeps a listing that still shows it from asking
@@ -641,7 +718,7 @@ func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 	s.mu.Lock()
 	// Finished, so no longer covers anything: a folder inside it that this
 	// walk went too deep to cache has to be queued, not left to it.
-	s.current = nil
+	s.current, s.stopped = nil, false
 	s.updatedAt = &at
 	s.mu.Unlock()
 }

@@ -223,8 +223,15 @@ func (s *Server) Poll(ctx context.Context) {
 	defer timer.Stop()
 
 	s.seed(ctx)
+	idling := false
 	for ctx.Err() == nil {
 		if s.idle() {
+			if !idling {
+				// Sizes that were only being refreshed can wait until
+				// someone is looking again.
+				idling = true
+				s.storage.DropStale()
+			}
 			// Nobody is watching. The timer is only a safety net: waking
 			// here does nothing but check again, and the baselines are only
 			// re-seeded once a browser has actually come back.
@@ -249,6 +256,7 @@ func (s *Server) Poll(ctx context.Context) {
 			}
 			continue
 		}
+		idling = false
 
 		s.sampleOnce(ctx)
 		if ctx.Err() != nil {
