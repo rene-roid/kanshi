@@ -55,9 +55,15 @@
     if (h) return h + "h " + m + "m";
     return m + "m";
   }
+  // The server's clock, as far as the last frames showed it. Times in the
+  // timeline and its records are the server's, so measuring them against a
+  // browser clock that is a minute off would cut the newest records off or
+  // leave a gap before "now".
+  let skew = 0;
+  function serverNow() { return Date.now() / 1000 + skew; }
   function ago(ts) {
     if (!ts) return "never";
-    return duration(Math.max(0, Date.now() / 1000 - ts)) + " ago";
+    return duration(Math.max(0, serverNow() - ts)) + " ago";
   }
   function severity(pct, warn, crit) {
     return pct >= (crit || 90) ? "crit" : pct >= (warn || 75) ? "warn" : "ok";
@@ -818,7 +824,7 @@
     points: [],               // [t, cpu%, mem%], oldest first
     at: null,                 // the record on screen, or null when live
   };
-  let lastLive = null, lastLiveStamp = "", tlToken = 0, tlLoad = 0;
+  let lastLive = null, lastLiveStamp = "", tlToken = 0, tlLoad = 0, tlSkew = 0;
 
   function clock(t, withDate) {
     const d = new Date(t * 1000);
@@ -835,7 +841,8 @@
   // quick range clicks cannot leave a different range on screen than the chip.
   async function loadTimeline() {
     const token = ++tlLoad;
-    const to = Math.floor(Date.now() / 1000), from = to - tl.range;
+    tlSkew = skew;
+    const to = Math.floor(serverNow()), from = to - tl.range;
     // About one point per pixel: finer than that is invisible.
     const n = Math.max(60, Math.min(1000, Math.round(tlSvg.getBoundingClientRect().width) || 600));
     let h;
@@ -990,7 +997,7 @@
 
   function step(dir) {
     if (tl.at !== null) pick(tl.at, dir);
-    else if (dir < 0) pick(Math.floor(Date.now() / 1000) + 1, -1);   // the newest record
+    else if (dir < 0) pick(Math.floor(serverNow()) + 1, -1);   // the newest record
   }
 
   function goLive() {
@@ -1096,7 +1103,7 @@
     (st) => { histInfo = st; loadTimeline(); });
 
   /* ── live stream ────────────────────────────────────────────────────── */
-  let source = null, retry = 1000, retryTimer = null;
+  let source = null, retry = 1000, retryTimer = null, skewSeen = false;
   // A connection can die without onerror (a NAT drops it, a phone wakes from
   // sleep), leaving the page frozen on its last frame. Missing three ticks in
   // a row counts as dead.
@@ -1123,15 +1130,30 @@
     if (document.hidden) return;
     source = new EventSource("/api/stream");
     armStale();
-    source.onopen = () => { retry = 1000; setConn("live", "live"); };
+    skewSeen = false;
+    // Open is not live: a server that went idle sends only a greeting until
+    // its first sample, a second or more later, and the page still shows
+    // whatever it had. The badge and the backoff wait for a frame.
     source.onmessage = (ev) => {
       armStale();
       let payload;
       try { payload = JSON.parse(ev.data); } catch (e) { return; }
+      retry = 1000;
       setConn("live", "live");
       if (payload.vitals || payload.docker) {
         lastLive = payload;
-        lastLiveStamp = "updated " + new Date().toLocaleTimeString();
+        // The frame says when it was sampled; a replayed one is older than
+        // the moment it arrived.
+        const ts = payload.vitals ? payload.vitals.ts : serverNow();
+        if (payload.vitals) {
+          // A replay only ever makes the estimate too low, so the highest one
+          // since this stream opened is the closest.
+          const est = ts - Date.now() / 1000;
+          skew = skewSeen ? Math.max(skew, est) : est;
+          skewSeen = true;
+          if (!$("#timeline").hidden && Math.abs(skew - tlSkew) > 5) loadTimeline();
+        }
+        lastLiveStamp = "updated " + new Date(ts * 1000).toLocaleTimeString();
         // Looking back holds the page on the picked moment; the stream keeps
         // running underneath so going back to live is instant.
         if (tl.at === null) renderFrame(payload, lastLiveStamp);
@@ -1156,6 +1178,7 @@
     if (document.hidden !== tabVisible) return;
     tabVisible = !document.hidden;
     if (!tabVisible) { disconnect(); setConn("down", "paused"); return; }
+    setConn("down", "connecting");
     connect();
     loadPage();
   });
