@@ -11,6 +11,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -99,6 +100,9 @@ type Config struct {
 	// Serve web assets from this directory instead of the ones baked into the
 	// binary. Only useful when iterating on the frontend.
 	WebDir string
+
+	// Warnings are the settings Load had to ignore, for the caller to log.
+	Warnings []string
 }
 
 // Flags are the command-line overrides. A zero value means "not given".
@@ -108,39 +112,40 @@ type Flags struct {
 	File   string
 }
 
-// Load reads flags, environment and kanshi.env. Unparseable values fall back
-// to the default rather than refusing to start — a typo in one knob should not
-// take the dashboard down.
+// Load reads flags, environment and kanshi.env. Unparseable or out-of-range
+// values fall back to the default rather than refusing to start — a typo in
+// one knob should not take the dashboard down — and are listed in Warnings.
 func Load(flags Flags) Config {
 	path, loaded := findFile(flags.File)
 	var file map[string]string
 	if loaded {
 		file, _ = ReadFile(path)
 	}
-	l := lookup{file: file}
+	l := &lookup{file: file}
 
 	access, accessSrc := l.access(flags.Access)
 	historyDays, historySrc := l.days("KANSHI_HISTORY_DAYS")
-	port := l.int("KANSHI_PORT", 8100)
+	port := l.int("KANSHI_PORT", 8100, 1, 65535)
 	if flags.Port > 0 {
 		port = flags.Port
 	}
 
+	const day = 24 * time.Hour
 	return Config{
-		PollInterval:      l.seconds("KANSHI_POLL_INTERVAL", 5*time.Second),
-		IdleTimeout:       l.seconds("KANSHI_IDLE_TIMEOUT", 30*time.Second),
-		DockerConcurrency: l.int("KANSHI_DOCKER_CONCURRENCY", 8),
+		PollInterval:      l.seconds("KANSHI_POLL_INTERVAL", 5*time.Second, time.Second, time.Hour),
+		IdleTimeout:       l.seconds("KANSHI_IDLE_TIMEOUT", 30*time.Second, 5*time.Second, day),
+		DockerConcurrency: l.int("KANSHI_DOCKER_CONCURRENCY", 8, 1, 64),
 		DockerHost:        l.dockerHost(),
 		StorageRoots:      l.list("KANSHI_STORAGE_ROOTS", "auto"),
-		StorageInterval:   l.seconds("KANSHI_STORAGE_INTERVAL", 6*time.Hour),
+		StorageInterval:   l.seconds("KANSHI_STORAGE_INTERVAL", 6*time.Hour, time.Minute, 366*day),
 		StorageExclude:    l.list("KANSHI_STORAGE_EXCLUDE", ""),
-		StorageMinRescan:  l.seconds("KANSHI_STORAGE_MIN_RESCAN", 30*time.Second),
-		StorageCPU:        l.float("KANSHI_STORAGE_CPU", 10),
-		TreeDepth:         l.int("KANSHI_TREE_DEPTH", 4),
+		StorageMinRescan:  l.seconds("KANSHI_STORAGE_MIN_RESCAN", 30*time.Second, time.Second, 366*day),
+		StorageCPU:        l.number("KANSHI_STORAGE_CPU", 10, 1, 100),
+		TreeDepth:         l.int("KANSHI_TREE_DEPTH", 4, 1, 32),
 		StorageCache:      l.string("KANSHI_STORAGE_CACHE", defaultCacheFile("storage.cache")),
 		HistoryRetention:  historyDays,
 		HistorySource:     historySrc,
-		HistoryInterval:   l.seconds("KANSHI_HISTORY_INTERVAL", 30*time.Second),
+		HistoryInterval:   l.seconds("KANSHI_HISTORY_INTERVAL", 30*time.Second, 5*time.Second, day),
 		HistoryDir:        l.string("KANSHI_HISTORY_DIR", defaultCacheFile("history")),
 		HostRoot:          strings.TrimRight(l.string("KANSHI_HOST_ROOT", ""), `/\`),
 		Access:            access,
@@ -150,6 +155,7 @@ func Load(flags Flags) Config {
 		File:              path,
 		FileLoaded:        loaded,
 		WebDir:            l.string("KANSHI_WEB_DIR", ""),
+		Warnings:          l.warnings,
 	}
 }
 
@@ -166,10 +172,11 @@ func defaultCacheFile(name string) string {
 
 // lookup resolves one setting against the environment, then the file.
 type lookup struct {
-	file map[string]string
+	file     map[string]string
+	warnings []string
 }
 
-func (l lookup) get(name string) (string, Source) {
+func (l *lookup) get(name string) (string, Source) {
 	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
 		return v, SourceEnv
 	}
@@ -182,7 +189,7 @@ func (l lookup) get(name string) (string, Source) {
 // access resolves the access mode. KANSHI_HOST is the setting this replaced;
 // it is still honoured, one level below KANSHI_ACCESS from the same source, so
 // an existing .env keeps meaning what it meant.
-func (l lookup) access(flag string) (string, Source) {
+func (l *lookup) access(flag string) (string, Source) {
 	if flag != "" {
 		return flag, SourceFlag
 	}
@@ -213,7 +220,7 @@ func hostToAccess(host string) string {
 
 // dockerHost honours DOCKER_HOST like the docker CLI does, then the older
 // KANSHI_DOCKER_SOCKET (a bare socket path), then the platform default.
-func (l lookup) dockerHost() string {
+func (l *lookup) dockerHost() string {
 	if v, _ := l.get("DOCKER_HOST"); v != "" {
 		return v
 	}
@@ -226,26 +233,37 @@ func (l lookup) dockerHost() string {
 	return defaultDockerHost
 }
 
-func (l lookup) string(name, def string) string {
+func (l *lookup) string(name, def string) string {
 	if v, _ := l.get(name); v != "" {
 		return v
 	}
 	return def
 }
 
-func (l lookup) int(name string, def int) int {
+func (l *lookup) int(name string, def, lo, hi int) int {
 	v, _ := l.get(name)
+	if v == "" {
+		return def
+	}
 	n, err := strconv.Atoi(v)
-	if err != nil {
+	if err != nil || n < lo || n > hi {
+		l.ignore(name, v, fmt.Sprintf("a whole number from %d to %d", lo, hi), fmt.Sprint(def))
 		return def
 	}
 	return n
 }
 
-func (l lookup) float(name string, def float64) float64 {
+// number reads a plain number within [lo, hi]. ParseFloat accepts NaN, Inf
+// and 1e30, which as an interval overflow into a negative duration and a
+// poller that never sleeps, so the range is checked rather than just the sign.
+func (l *lookup) number(name string, def, lo, hi float64) float64 {
 	v, _ := l.get(name)
+	if v == "" {
+		return def
+	}
 	n, err := strconv.ParseFloat(v, 64)
-	if err != nil {
+	if err != nil || !(n >= lo && n <= hi) { // NaN fails both
+		l.ignore(name, v, fmt.Sprintf("a number from %g to %g", lo, hi), strconv.FormatFloat(def, 'g', -1, 64))
 		return def
 	}
 	return n
@@ -253,28 +271,23 @@ func (l lookup) float(name string, def float64) float64 {
 
 // seconds accepts a bare number of seconds, matching the Compose file's plain
 // integers.
-func (l lookup) seconds(name string, def time.Duration) time.Duration {
-	v, _ := l.get(name)
-	n, err := strconv.ParseFloat(v, 64)
-	if err != nil || n <= 0 {
-		return def
-	}
-	return time.Duration(n * float64(time.Second))
+func (l *lookup) seconds(name string, def, lo, hi time.Duration) time.Duration {
+	return time.Duration(l.number(name, def.Seconds(), lo.Seconds(), hi.Seconds()) * float64(time.Second))
 }
 
-// days accepts a number of days, fractions included. Anything that is not a
-// positive number means off, but still says where it came from: an explicit
-// 0 in the environment pins the setting off just as firmly as a 7 pins it on.
-func (l lookup) days(name string) (time.Duration, Source) {
-	v, src := l.get(name)
-	n, err := strconv.ParseFloat(v, 64)
-	if err != nil || n <= 0 {
-		return 0, src
-	}
-	return time.Duration(n * float64(24*time.Hour)), src
+// days accepts a number of days, fractions included, and 0 for off. Even a
+// value that is ignored still says where it came from: an explicit 0 in the
+// environment pins the setting off just as firmly as a 7 pins it on.
+func (l *lookup) days(name string) (time.Duration, Source) {
+	_, src := l.get(name)
+	return time.Duration(l.number(name, 0, 0, 366) * float64(24*time.Hour)), src
 }
 
-func (l lookup) list(name, def string) []string {
+func (l *lookup) ignore(name, value, want, def string) {
+	l.warnings = append(l.warnings, fmt.Sprintf("ignoring %s=%q, which is not %s; using %s", name, value, want, def))
+}
+
+func (l *lookup) list(name, def string) []string {
 	raw, _ := l.get(name)
 	if raw == "" {
 		raw = def

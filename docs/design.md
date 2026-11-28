@@ -20,6 +20,13 @@ that one directory, and each subfolder's size comes from a small cache file. Onl
 never seen, or has not measured for `KANSHI_STORAGE_INTERVAL` (six hours), is walked, and only its own subtree.
 Only the folder someone opened is ever refreshed, so a disk nobody is looking at is never read.
 
+Refreshing stops with the viewer too. After six hours every folder in `/` is stale, so opening the page queues a
+walk of each one: the whole root filesystem, 3.9 million inodes on the homeserver. A ten-second glance used to
+leave that running for minutes. Now, when the poller goes idle, walks that would only replace a size already on
+screen are dropped from the queue, and one that is running is stopped without recording anything, so the old size
+stays and is found stale again next time. A folder that has no size at all, and a rescan asked for by hand, are
+still finished: someone asked for those.
+
 This matters more than it sounds. On the homeserver this was written for, the previous version scanned every
 30 minutes whether or not anyone was watching: each scan read ~2.8 GB of directory metadata from disk (the 96 MB
 memory limit lets the kernel drop that cache between scans) and used ~42 CPU-seconds. That added up to ~130 GB of
@@ -49,9 +56,17 @@ ones to the back. A folder inside one that is already queued or being walked is 
 shows it as "sizing…" until then. Each finished walk bumps a timestamp on the live stream, which is the page's cue
 to re-read the folder on screen.
 
+The queue is held under the same lock every live frame takes to report it, so adding to it has to be quick however
+wide the folder. The queued paths are also kept as a set: whether a folder is already covered is a lookup for each
+of its ancestors, and folders made redundant by a new one are dropped in a single pass. A folder with 20,000
+subfolders queues in 40 ms. Comparing every new folder against every queued one took over a minute, with the
+dashboard frozen for all of it, and happened again each time the page re-read the folder.
+
 The whole cache sits in memory (a few thousand entries for all of `/` on the homeserver) and goes to disk as one
-`encoding/gob` file after each walk: written to a temporary file, then renamed over the old one, so a crash
-mid-write leaves the previous cache intact. Nothing here needs a database. A folder's own subfolders are the only
+`encoding/gob` file: written to a temporary file, then renamed over the old one, so a crash mid-write leaves the
+previous cache intact. It is written when the queue runs dry, and once a minute while it does not, rather than
+after every walk: a wide folder finishes thousands of walks in a row, and each write is the whole file. A crash
+loses at most that minute, which the next listing queues again. Nothing here needs a database. A folder's own subfolders are the only
 query, and one walk at a time is the only writer, so a map and a file do the job with no dependency. A file that is
 missing, unreadable or from another version is simply started over. It lives in the user's cache folder, `/data`
 in the image (a volume, since the root filesystem is read-only), or the systemd unit's `CacheDirectory`. If it
@@ -73,7 +88,11 @@ Records go to one gzip file per clock hour, plus a new one on every start, named
 record is one line: its time, CPU% and RAM% as plain text, then the frame as JSON without port mappings (most
 of its bytes, and a link into the past would open the present anyway). The gzip stream is flushed after each
 line, so the current file is readable as it grows and a crash loses at most the record being written. Files are
-never reopened for appending, because a stream torn by a crash would hide anything written after it.
+never reopened for appending, because a stream torn by a crash would hide anything written after it. A write
+that fails, on a full disk say, ends its file the same way, and the next record starts a new one. Records have
+to come in time order, so one dated more than five minutes ahead of the clock is refused, and on start any
+already on disk are ignored: a box that boots a year ahead before NTP catches up would otherwise stop history
+for a year.
 
 The three leading numbers are all the timeline draws, so they are read into memory at startup and kept for the
 whole retention window, about 16 bytes a record. A frame is only read back when someone picks a moment, from the
@@ -131,6 +150,11 @@ CPU temperature sensor is located once, not searched for every tick, and the set
 adapters are refreshed once a minute. A full sample takes about **0.14 ms and 10 small allocations**, down from
 3.1 ms and 600.
 
+Volume usage is read once a minute too, on its own goroutine. A network mount that has gone away can hang `statfs`
+for good, and nothing can cancel it, so a tick waits two seconds for a fresh reading and otherwise shows the last
+one. A stuck read never holds up the processor and memory numbers, and on shutdown kanshi waits at most five
+seconds for its workers before it closes history and the cache anyway.
+
 Throughput only counts physical hardware. Summing every line of `/proc/net/dev` counts a container's traffic up
 to three times (its veth, the Docker bridge, the real NIC) plus loopback; summing every block device counts LVM
 and dm-crypt I/O again on the disk underneath. Only adapters and disks that sysfs ties to a real device are summed.
@@ -151,6 +175,15 @@ Windows, `GetFileInformationByHandleEx` returns names, attributes, sizes and fil
 per call, so no file is opened or stat'ed individually. Each BFS level's paths are packed into one buffer, and the
 heap goes back to the OS as soon as the walk ends.
 
+**Nothing holds a whole directory.** The readers hand over one entry at a time and forget it. The walk adds a
+file's bytes to a total and puts a subfolder's path on the next level; a listing counts the files as they go by
+and keeps the 32 largest. Listing a folder of 300,000 files used to build a 136 MB slice to show 32 names, in a
+container with an 80 MB soft limit. It now allocates under 0.1 MB, the same as for an empty folder.
+
+The path to a folder is resolved the same way. Each name on the way down is looked up in the directory above it
+by name alone, and only the entry that matches is stat'ed, to check it is a real directory on the root's
+filesystem. Opening an empty folder whose parent holds 300,000 files went from 945 ms to 109 ms.
+
 **It never follows links.** Symlinks on Linux, and junctions, symlinks and mounted folders on Windows (every
 reparse point with the name-surrogate bit), are skipped, so nothing loops and nothing is counted twice. OneDrive
 placeholders are not name surrogates and are walked normally; files that live only in the cloud take no space and
@@ -161,8 +194,13 @@ once by file ID; elsewhere hard links are rare enough that tracking every ID wou
 the lowest best-effort I/O class on Linux, or in `THREAD_MODE_BACKGROUND` on Windows (which lowers CPU, I/O and
 memory priority together). Both are per-thread settings, and the runtime retires that thread when the walk ends
 rather than handing it to the poller. Low priority only matters when something else wants the CPU, so the walk
-also measures the process's CPU time (its garbage collection included) and sleeps between directories to average
-`KANSHI_STORAGE_CPU` (10% of one core by default). Time spent waiting on the disk counts as idle.
+also measures the process's CPU time (its garbage collection included) and sleeps every couple of thousand entries
+to average `KANSHI_STORAGE_CPU` (10% of one core by default). Time spent waiting on the disk counts as idle.
+
+That count runs inside a directory as well as across them, because one directory can be most of a walk. No single
+sleep is longer than two seconds, and what it does not cover is carried into the next one rather than written
+off. Before both, a directory of 300,000 files was read in one go and forgiven most of what it owed: a 10% setting
+measured 26.5% there. It now measures 9.8%.
 
 **Unreadable directories are reported, not hidden.** If the walk cannot enter a directory it is counted and the
 storage card says so — a silently truncated tree that under-reports by 300 GB is worse than an obviously incomplete
@@ -176,7 +214,9 @@ a returning browser downloads nothing but a 304 for the page itself.
 
 Live updates are one Server-Sent Events stream per browser. It is gzip-compressed for the life of the connection:
 consecutive updates are nearly identical and deflate's window reaches back into the previous one, so a ~16 KB update
-costs about 2 KB on the wire — a minute of watching went from 214 KB to 28 KB on the homeserver. The containers table updates rows in place rather than rebuilding itself every
+costs about 2 KB on the wire — a minute of watching went from 214 KB to 28 KB on the homeserver. Each stream's compressor
+is about 0.7 MB, so they are pooled across reconnects, and at most 32 streams are open at once: there is no login,
+and past that a newcomer gets a 503 rather than letting anyone on the network run kanshi out of memory. The containers table updates rows in place rather than rebuilding itself every
 tick, and a background tab drops its stream, which is what lets the server go idle.
 
 ## Permissions
@@ -196,3 +236,7 @@ a ceiling on the cache, and the kernel reclaims it under pressure. `GOMEMLIMIT` 
 unusually large filesystem makes the collector work harder instead of getting the container OOM-killed. The
 standalone binaries set the same kind of budget on themselves (two scheduler threads, a 128 MB soft memory limit)
 unless `GOMAXPROCS` or `GOMEMLIMIT` say otherwise.
+
+The ceiling has a price on one very large folder. The inodes of 300,000 files do not fit in 96 MB, so the kernel
+drops them as fast as kanshi stats them: listing that folder from disk took 40 s, against 1.4 s with a 1 GB
+limit, with kanshi's own heap at 7 MB both times. Raising `mem_limit` is the fix where such a folder matters.

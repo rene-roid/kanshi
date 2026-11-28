@@ -153,6 +153,10 @@ Precedence is: flag, then environment, then file, then the default.
 | `KANSHI_HOST_ROOT` | | *(none; `/hostfs` in the image)* | Where the host's `/` is mounted when running in a container |
 | `KANSHI_WEB_DIR` | | *(embedded)* | Serve the frontend from disk, for frontend development |
 
+A number outside its range is ignored with a warning in the log, and the default is used instead: poll interval
+1–3600 s, idle timeout 5 s to a day, history interval 5 s to a day, history days 0–366, Docker concurrency 1–64,
+storage CPU 1–100, tree depth 1–32, storage interval a minute to 366 days, minimum rescan 1 s to 366 days.
+
 `kanshi --help` lists the flags; `kanshi --version` prints the version.
 
 ### What the storage map covers
@@ -168,7 +172,8 @@ Nothing is scanned up front. Opening a folder lists it on the spot, and each sub
 cache file; the ones it has never seen, or not for six hours, are measured in the background, at the lowest CPU
 and disk priority and throttled to a tenth of one core. The first visit to `/` still measures most of the disk
 once. After that, opening a folder is instant, restarts included, and only folders someone opens are measured
-again. **Rescan** re-measures the folders on screen.
+again, and only while someone is looking: re-measuring stops when the last browser leaves. **Rescan** re-measures
+the folders on screen.
 
 ## Updating
 

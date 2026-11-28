@@ -408,3 +408,38 @@ func TestRebindingHostIsRefused(t *testing.T) {
 		t.Fatalf("LAN IP Host got %d, want 200", lan.Code)
 	}
 }
+
+// A crash in the middle of saving a setting leaves its temporary file next to
+// the settings file. Starting again clears them out, and nothing else.
+func TestStartupRemovesLeftoverTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	files := map[string]bool{ // name -> still there after startup
+		config.FileName:      true,
+		".kanshi-123.env":    false,
+		".kanshi-456.tmp":    false,
+		".kanshi-fresh.env":  true, // a save under way right now
+		"notes.env":          true,
+		".kanshi-mine.other": true,
+	}
+	for name := range files {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if name != ".kanshi-fresh.env" {
+			os.Chtimes(p, old, old)
+		}
+	}
+	cfg := newServer(t).cfg
+	cfg.File = filepath.Join(dir, config.FileName)
+	if _, err := New(cfg, web, "test", t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	for name, kept := range files {
+		_, err := os.Stat(filepath.Join(dir, name))
+		if there := err == nil; there != kept {
+			t.Errorf("%s: there = %v after startup, want %v", name, there, kept)
+		}
+	}
+}

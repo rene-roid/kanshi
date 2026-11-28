@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // FileName is the optional settings file. It uses the same KEY=VALUE format
@@ -89,13 +90,47 @@ func Writable(path string) bool {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false
 	}
-	f, err := os.CreateTemp(dir, ".kanshi-*.tmp")
+	f, err := os.CreateTemp(dir, tempPatterns[0])
 	if err != nil {
 		return false
 	}
 	f.Close()
 	os.Remove(f.Name())
 	return true
+}
+
+// Temporary files Writable and SaveValue make next to the settings file.
+var tempPatterns = []string{".kanshi-*.tmp", ".kanshi-*.env"}
+
+// RemoveLeftovers deletes the temporary files that a save cut short by a
+// crash left next to path. Only ones over a minute old go, so a save that is
+// under way right now in another kanshi using the same folder is left alone.
+func RemoveLeftovers(path string) {
+	if path == "" {
+		return
+	}
+	dir := filepath.Dir(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !isTemp(e.Name()) {
+			continue
+		}
+		if info, err := e.Info(); err == nil && time.Since(info.ModTime()) > time.Minute {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
+
+func isTemp(name string) bool {
+	for _, p := range tempPatterns {
+		if ok, _ := filepath.Match(p, name); ok {
+			return true
+		}
+	}
+	return false
 }
 
 // SaveValue sets one key in the file, keeping every other line — comments
@@ -130,11 +165,19 @@ func SaveValue(path, key, value string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".kanshi-*.env")
+	tmp, err := os.CreateTemp(filepath.Dir(path), tempPatterns[1])
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
+	// A temporary file is private to its owner. The file it replaces may be
+	// someone's bind-mounted .env, which they still need to read.
+	if info, err := os.Stat(path); err == nil {
+		if err := tmp.Chmod(info.Mode().Perm()); err != nil {
+			tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
 		tmp.Close()
 		return err

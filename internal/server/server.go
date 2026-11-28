@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rene-roid/kanshi/internal/access"
@@ -62,6 +63,14 @@ type Server struct {
 	subs     map[chan []byte]struct{}
 	lastSee  time.Time
 
+	// streams counts open /api/stream connections, against maxStreams.
+	streams atomic.Int32
+
+	// flight is the sample REST reads are waiting on while the poller is
+	// idle, so a burst of them costs one Docker pass rather than one each.
+	flightMu sync.Mutex
+	flight   *flight
+
 	// wake releases the poller from its idle sleep. Buffered by one so a
 	// signal is never lost and no sender ever blocks.
 	wake chan struct{}
@@ -92,6 +101,10 @@ func New(cfg config.Config, web fs.FS, version string, logf func(string, ...any)
 	if err != nil {
 		return nil, err
 	}
+	for _, w := range cfg.Warnings {
+		logf("warning: %s", w)
+	}
+	config.RemoveLeftovers(cfg.File)
 	r := roots.NewResolver(cfg.StorageRoots, cfg.HostRoot)
 	hostname, _ := os.Hostname()
 	return &Server{
@@ -143,6 +156,39 @@ func (s *Server) sampleOnce(ctx context.Context) Frame {
 	return frame
 }
 
+type flight struct {
+	done  chan struct{}
+	frame Frame
+}
+
+// current is the poller's latest frame, or, while it is idle, a sample
+// shared with every other read that asks at the same time.
+func (s *Server) current() Frame {
+	s.mu.RLock()
+	latest := s.latest
+	s.mu.RUnlock()
+	if latest.Vitals != nil {
+		return latest
+	}
+
+	s.flightMu.Lock()
+	if f := s.flight; f != nil {
+		s.flightMu.Unlock()
+		<-f.done
+		return f.frame
+	}
+	f := &flight{done: make(chan struct{})}
+	s.flight = f
+	s.flightMu.Unlock()
+
+	f.frame = s.sampleOnce(s.base)
+	s.flightMu.Lock()
+	s.flight = nil
+	s.flightMu.Unlock()
+	close(f.done)
+	return f.frame
+}
+
 // sampleDocker bounds one Docker pass, so a daemon that accepts connections
 // and then hangs costs the page its container list for a tick, not its CPU
 // and memory numbers too.
@@ -177,8 +223,15 @@ func (s *Server) Poll(ctx context.Context) {
 	defer timer.Stop()
 
 	s.seed(ctx)
+	idling := false
 	for ctx.Err() == nil {
 		if s.idle() {
+			if !idling {
+				// Sizes that were only being refreshed can wait until
+				// someone is looking again.
+				idling = true
+				s.storage.DropStale()
+			}
 			// Nobody is watching. The timer is only a safety net: waking
 			// here does nothing but check again, and the baselines are only
 			// re-seeded once a browser has actually come back.
@@ -203,6 +256,7 @@ func (s *Server) Poll(ctx context.Context) {
 			}
 			continue
 		}
+		idling = false
 
 		s.sampleOnce(ctx)
 		if ctx.Err() != nil {
@@ -290,10 +344,27 @@ func (s *Server) Handler() http.Handler {
 // it the header overhead eats the saving.
 const gzipMin = 1024
 
+// gzipPool serves both plain responses and streams. A writer is ~0.7 MB, so
+// an EventSource reconnecting every few seconds would otherwise make that much
+// garbage each time.
 var gzipPool = sync.Pool{New: func() any {
 	w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
 	return w
 }}
+
+func getGzip(w io.Writer) *gzip.Writer {
+	gz := gzipPool.Get().(*gzip.Writer)
+	gz.Reset(w)
+	return gz
+}
+
+// putGzip finishes the stream and pools the writer, pointed at io.Discard so
+// the pool does not keep the last response alive.
+func putGzip(gz *gzip.Writer) {
+	_ = gz.Close()
+	gz.Reset(io.Discard)
+	gzipPool.Put(gz)
+}
 
 func acceptsGzip(r *http.Request) bool {
 	return strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
@@ -314,33 +385,19 @@ func writeJSON(w http.ResponseWriter, r *http.Request, v any) {
 		return
 	}
 	h.Set("Content-Encoding", "gzip")
-	gz := gzipPool.Get().(*gzip.Writer)
-	gz.Reset(w)
+	gz := getGzip(w)
 	_, _ = gz.Write(body)
-	_ = gz.Close()
-	gzipPool.Put(gz)
+	putGzip(gz)
 }
 
 func (s *Server) handleVitals(w http.ResponseWriter, r *http.Request) {
 	s.touch()
-	s.mu.RLock()
-	latest := s.latest
-	s.mu.RUnlock()
-	if latest.Vitals == nil {
-		latest = s.sampleOnce(s.base)
-	}
-	writeJSON(w, r, latest.Vitals)
+	writeJSON(w, r, s.current().Vitals)
 }
 
 func (s *Server) handleContainers(w http.ResponseWriter, r *http.Request) {
 	s.touch()
-	s.mu.RLock()
-	latest := s.latest
-	s.mu.RUnlock()
-	if latest.Docker == nil {
-		latest = s.sampleOnce(s.base)
-	}
-	writeJSON(w, r, latest.Docker)
+	writeJSON(w, r, s.current().Docker)
 }
 
 func (s *Server) handleStorage(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +459,20 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, r, map[string]bool{"ok": true})
 }
 
+// maxStreams bounds open live streams. Each holds a gzip writer and keeps the
+// poller awake, and there is no login, so anyone who can reach the port could
+// otherwise open them until kanshi runs out of memory. A household's phones
+// and tabs come nowhere near it.
+const maxStreams = 32
+
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
+	if s.streams.Add(1) > maxStreams {
+		s.streams.Add(-1)
+		http.Error(w, "too many open dashboards; close one and reload", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.streams.Add(-1)
+
 	ch := make(chan []byte, 1)
 	s.mu.Lock()
 	s.subs[ch] = struct{}{}
@@ -429,8 +499,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if acceptsGzip(r) {
 		h.Set("Content-Encoding", "gzip")
 		h.Set("Vary", "Accept-Encoding")
-		gz, _ = gzip.NewWriterLevel(w, gzip.BestSpeed)
-		defer gz.Close()
+		gz = getGzip(w)
+		defer putGzip(gz)
 		out = gz
 	}
 	w.WriteHeader(http.StatusOK)
@@ -554,7 +624,15 @@ func (s *Server) Run(ctx context.Context, mode access.Mode) error {
 	_ = srv.Shutdown(shutdown)
 	mgr.Close()
 	s.docker.Close()
-	wg.Wait()
+	// A worker stuck in a system call must not keep history and the cache
+	// from being closed: past this, a container stop ends in a SIGKILL.
+	stopped := make(chan struct{})
+	go func() { wg.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-shutdown.Done():
+		s.logf("shutting down without waiting for a stuck worker")
+	}
 	s.historyMu.Lock()
 	s.stopHistory()
 	s.historyMu.Unlock()

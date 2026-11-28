@@ -3,9 +3,14 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -215,6 +220,92 @@ func TestSizesSurviveARestart(t *testing.T) {
 	}
 }
 
+// Writing the cache is the whole file every time, so a queue of walks writes
+// it when it runs dry, and once a minute until then.
+func TestTheCacheIsSavedOncePerDrain(t *testing.T) {
+	root := fixture(t)
+	db := filepath.Join(t.TempDir(), "cache", "storage.cache")
+	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
+	defer s.Close()
+	s.cfg.StorageMinRescan = 0
+	onDisk := func() (int64, bool) {
+		c, err := openCache(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, ok := c.get(roots.Key(filepath.Join(root, "a")))
+		return a.size, ok
+	}
+	walkNext := func(w *walker) {
+		j, ok := s.next()
+		if !ok {
+			t.Fatal("nothing queued")
+		}
+		s.walkOne(context.Background(), w, j)
+	}
+
+	if st, _ := s.Rescan(0, ""); st.Queued != 2 {
+		t.Fatalf("status = %+v, want a and nested queued", st)
+	}
+	w := s.newWalker()
+	s.saved = time.Now()
+	walkNext(w)
+	if st := s.Status(); st.Queued != 1 || st.UpdatedAt == nil {
+		t.Fatalf("status = %+v, want one walk done and one queued", st)
+	}
+	if _, ok := onDisk(); ok {
+		t.Error("the cache was written after one walk, with another still queued")
+	}
+	// A long queue is saved along the way.
+	s.saved = time.Now().Add(-2 * saveEvery)
+	walkNext(w)
+	if size, _ := onDisk(); size != sizeA+sizeDeep {
+		t.Errorf("a minute into a queue, a is %d on disk, want %d", size, sizeA+sizeDeep)
+	}
+
+	write(t, filepath.Join(root, "a", "more.bin"), sizeA)
+	s.Rescan(0, "")
+	s.drain(context.Background())
+	if size, _ := onDisk(); size != 2*sizeA+sizeDeep {
+		t.Errorf("after the queue drained, a is %d on disk, want %d", size, 2*sizeA+sizeDeep)
+	}
+}
+
+func TestAFailedSaveShowsInTheStatus(t *testing.T) {
+	root := fixture(t)
+	dir := filepath.Join(t.TempDir(), "cache")
+	db := filepath.Join(dir, "storage.cache")
+	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
+	defer s.Close()
+
+	// With its folder gone, there is nowhere to write the temporary file.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	list(t, s, 0, "")
+	if st := s.Status(); st.Error == nil || !strings.HasPrefix(*st.Error, "storage cache: ") {
+		t.Fatalf("status = %+v, want the failed save reported", st)
+	}
+
+	// The next drain tries again, and the sizes walked meanwhile go with it.
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.StorageMinRescan = 0
+	s.Rescan(0, "")
+	s.drain(context.Background())
+	if st := s.Status(); st.Error != nil {
+		t.Errorf("status = %+v, want the error cleared", st)
+	}
+	c, err := openCache(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested, _ := c.get(roots.Key(filepath.Join(root, "nested"))); nested.size != sizeNested {
+		t.Errorf("nested is %d on disk, want %d", nested.size, sizeNested)
+	}
+}
+
 func TestStaleAndRescannedFoldersAreWalkedAgain(t *testing.T) {
 	root := fixture(t)
 	s := scanner(t, root, root)
@@ -359,6 +450,338 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	s.enqueue([]job{j(xa), j(xb)}, true)
 	if got := keys(); len(got) != 2 || got[0] != x || got[1] != y {
 		t.Errorf("queue = %v, want x then y and nothing inside x", got)
+	}
+}
+
+func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	j := func(p string) job {
+		p = filepath.Join(string(filepath.Separator), filepath.FromSlash(p))
+		return job{path: p, key: roots.Key(p)}
+	}
+	queue := func() []string {
+		var out []string
+		for _, q := range s.queue {
+			out = append(out, filepath.ToSlash(q.path[1:]))
+		}
+		return out
+	}
+
+	s.enqueue([]job{j("old/a"), j("old/b"), j("both"), j("new/b")}, false)
+	// A missing folder inside one queued as stale: that walk is now waited for.
+	s.enqueue([]job{j("new/a"), j("both/inner")}, true)
+	// A stale folder that replaces a missing one inside it is waited for too.
+	s.enqueue([]job{j("new")}, false)
+	if got, want := queue(), []string{"both", "old/a", "old/b", "new"}; !slices.Equal(got, want) {
+		t.Fatalf("queue = %v, want %v", got, want)
+	}
+	s.DropStale()
+	if got, want := queue(), []string{"both", "new"}; !slices.Equal(got, want) {
+		t.Errorf("queue after DropStale = %v, want %v", got, want)
+	}
+	if st := s.Status(); st.Queued != 2 || len(s.queued) != 2 {
+		t.Errorf("status = %+v with %d keys, want 2 queued", st, len(s.queued))
+	}
+	// What was dropped can be queued again.
+	s.enqueue([]job{j("old/a")}, false)
+	if got, want := queue(), []string{"both", "new", "old/a"}; !slices.Equal(got, want) {
+		t.Errorf("queue = %v, want %v", got, want)
+	}
+
+	// A running refresh is stopped, and no longer stands in for the folders
+	// inside it...
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run")}, false)
+	if cur, _ := s.next(); cur.path != j("run").path || cur.urgent {
+		t.Fatalf("walking %+v, want run as a refresh", cur)
+	}
+	s.DropStale()
+	s.enqueue([]job{j("run/inner")}, true)
+	if got, want := queue(), []string{"run/inner"}; !s.stopped || !slices.Equal(got, want) {
+		t.Errorf("stopped = %v, queue = %v; want run stopped and %v queued", s.stopped, got, want)
+	}
+	// ...unless a listing started waiting on it first.
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run")}, false)
+	s.next()
+	s.enqueue([]job{j("run/inner")}, true)
+	s.DropStale()
+	if st := s.Status(); s.stopped || st.Queued != 0 || !st.Scanning {
+		t.Errorf("stopped = %v, status = %+v; want run to carry on alone", s.stopped, st)
+	}
+}
+
+// A refresh that is under way when the last viewer leaves stops where it is,
+// and none of it reaches the cache.
+func TestDropStaleStopsARunningRefresh(t *testing.T) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	write(t, filepath.Join(root, "wide", "data.bin"), sizeA)
+	for i := 0; i < throttleEvery+100; i++ {
+		if err := os.WriteFile(filepath.Join(root, "wide", fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := scanner(t, root, root)
+	wide := list(t, s, 0, "").Dirs[0]
+	if wide.Name != "wide" || wide.Size != sizeA {
+		t.Fatalf("wide = %+v, want it sized at %d", wide, sizeA)
+	}
+	sizedAt := *s.Status().UpdatedAt
+	write(t, filepath.Join(root, "wide", "more.bin"), sizeBig)
+
+	// The walker checks its CPU use part-way through the folder, which here
+	// is the moment the last viewer leaves.
+	leaves := 0
+	walkWide := func() {
+		t.Helper()
+		j, ok := s.next()
+		if !ok {
+			t.Fatal("nothing queued")
+		}
+		w := s.newWalker()
+		th, _, _ := fakeThrottle(10)
+		used := th.used
+		th.used = func() time.Duration {
+			leaves++
+			s.DropStale()
+			return used()
+		}
+		w.pace = th
+		s.walkOne(context.Background(), w, j)
+	}
+
+	s.cfg.StorageInterval = time.Nanosecond
+	if l, _ := s.List(0, ""); l.Pending != 0 || s.Status().Queued != 1 {
+		t.Fatalf("listing = %+v, status = %+v; want wide queued as stale", l, s.Status())
+	}
+	s.cfg.StorageInterval = time.Hour
+	walkWide()
+	if done := s.progressDone.Load(); leaves != 1 || done != 0 {
+		t.Errorf("the walk checked in %d times and counted %d bytes, want it stopped inside the folder", leaves, done)
+	}
+	if st := s.Status(); st.Scanning || st.Queued != 0 || *st.UpdatedAt != sizedAt {
+		t.Errorf("status = %+v, want nothing running and nothing new recorded", st)
+	}
+	if l, _ := s.List(0, ""); l.Dirs[0].Size != sizeA {
+		t.Errorf("wide = %d after a dropped refresh, want the old %d", l.Dirs[0].Size, sizeA)
+	}
+
+	// The same walk asked for by hand runs to the end.
+	s.cfg.StorageMinRescan = 0
+	s.Rescan(0, "")
+	walkWide()
+	if l, _ := s.List(0, ""); l.Dirs[0].Size != sizeA+sizeBig || leaves != 2 {
+		t.Errorf("wide = %d after %d checks, want %d after 2", l.Dirs[0].Size, leaves, sizeA+sizeBig)
+	}
+}
+
+// A folder with tens of thousands of subfolders queues them all at once, and
+// queues them again every time the page re-reads it. Both happen under the
+// lock Status takes on every live frame.
+func TestQueueingAWideFolderIsNotQuadratic(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	const n = 20000
+	jobs := make([]job, n)
+	for i := range jobs {
+		p := filepath.Join("/wide", fmt.Sprintf("d%05d", i))
+		jobs[i] = job{path: p, key: roots.Key(p)}
+	}
+	started := time.Now()
+	s.enqueue(jobs, false)
+	s.enqueue(jobs, false)
+	// The same folders, now urgent: all of them move up front, in order.
+	s.enqueue(jobs[n/2:], true)
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("queueing %d folders three times took %v", n, took)
+	}
+	if st := s.Status(); st.Queued != n || !st.Scanning {
+		t.Errorf("status = %+v, want %d queued", st, n)
+	}
+	if first, last := s.queue[0].path, s.queue[n-1].path; first != jobs[n/2].path || last != jobs[n/2-1].path {
+		t.Errorf("queue runs from %s to %s, want the urgent half first", first, last)
+	}
+
+	// One walk of the folder they are all in replaces every one of them.
+	wide := filepath.Join("/wide")
+	s.enqueue([]job{{path: wide, key: roots.Key(wide)}}, true)
+	if st := s.Status(); st.Queued != 1 || len(s.queued) != 1 {
+		t.Errorf("status = %+v with %d keys, want only the parent queued", st, len(s.queued))
+	}
+}
+
+func TestParentKey(t *testing.T) {
+	sep := roots.Sep
+	root := roots.Key(string(filepath.Separator))
+	deep := root + "a" + sep + "b:" + sep + "c"
+	var got []string
+	for key, ok := deep, true; ok; key, ok = parentKey(key) {
+		got = append(got, key)
+	}
+	want := []string{deep, root + "a" + sep + "b:", root + "a", root}
+	if !slices.Equal(got, want) {
+		t.Errorf("ancestors of %s = %q, want %q", deep, got, want)
+	}
+}
+
+// A listing counts every file but names only the largest, so what it costs in
+// memory must not grow with the folder.
+func TestListingAHugeFolderKeepsOnlyWhatItShows(t *testing.T) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	const empty, sized = 6000, 40
+	write(t, filepath.Join(root, "many", "sub", "x.bin"), 4096)
+	for i := 0; i < empty; i++ {
+		if err := os.WriteFile(filepath.Join(root, "many", fmt.Sprintf("e%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var total int64
+	for i := 1; i <= sized; i++ {
+		write(t, filepath.Join(root, "many", fmt.Sprintf("s%02d", i)), i*4096)
+		total += int64(i * 4096)
+	}
+	s := scanner(t, root, root)
+	s.List(0, "many") // the roots are resolved and the page cache warm
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	l, _ := s.List(0, "many")
+	runtime.ReadMemStats(&after)
+
+	if l.FileCount != empty+sized || l.FileBytes != total || len(l.Dirs) != 1 || l.Dirs[0].Name != "sub" {
+		t.Errorf("listing = %d files, %d bytes, dirs %+v; want %d files, %d bytes and sub", l.FileCount, l.FileBytes, l.Dirs, empty+sized, total)
+	}
+	if len(l.Files) != topFiles || l.Files[0] != (Entry{Name: "s40", Size: 40 * 4096}) || l.Files[topFiles-1] != (Entry{Name: "s09", Size: 9 * 4096}) {
+		t.Errorf("files = %+v, want the %d largest, s40 down to s09", l.Files, topFiles)
+	}
+	// The reader's buffer is 32 or 64 KB of this; an entry kept per file
+	// would be several times the limit.
+	if got := after.TotalAlloc - before.TotalAlloc; got > 160<<10 {
+		t.Errorf("listing %d files allocated %d KB, want it not to grow with the folder", l.FileCount, got>>10)
+	} else {
+		t.Logf("listing %d files allocated %d KB", l.FileCount, got>>10)
+	}
+}
+
+// fakeThrottle is a throttle on a clock that only moves when the test, or a
+// pause, moves it.
+func fakeThrottle(percent float64) (th *throttle, work func(cpu, wall time.Duration), pauses *[]time.Duration) {
+	clock, cpu := time.Unix(0, 0), time.Duration(0)
+	pauses = new([]time.Duration)
+	th = newThrottle(percent)
+	th.now = func() time.Time { return clock }
+	th.used = func() time.Duration { return cpu }
+	th.sleep = func(_ context.Context, d time.Duration) error {
+		*pauses = append(*pauses, d)
+		clock = clock.Add(d)
+		return nil
+	}
+	th.mark, th.cpu = clock, cpu
+	work = func(c, wall time.Duration) {
+		cpu += c
+		clock = clock.Add(wall)
+	}
+	return th, work, pauses
+}
+
+func TestThrottleCarriesWhatOnePauseCannotCover(t *testing.T) {
+	th, work, pauses := fakeThrottle(10)
+	ctx := context.Background()
+
+	// A second of CPU in one stretch, at 10%, is owed nine seconds of sleep.
+	// One pause is never longer than throttlePause, so the rest follows.
+	work(time.Second, time.Second)
+	for i := 0; i < 8; i++ {
+		if err := th.wait(ctx, throttleEvery); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := time.Second
+	if want := []time.Duration{2 * s, 2 * s, 2 * s, 2 * s, s}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Stretches too short to be worth a timer add up rather than vanish:
+	// 90 µs of CPU in 100 µs owes 800 µs each time.
+	*pauses = nil
+	for i := 0; i < 5; i++ {
+		work(90*time.Microsecond, 100*time.Microsecond)
+		th.wait(ctx, throttleEvery)
+	}
+	if want := []time.Duration{1600 * time.Microsecond, 1600 * time.Microsecond}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Time spent waiting on the disk pays off what is owed, but is not
+	// banked against later work.
+	*pauses = nil
+	work(time.Millisecond, time.Minute)
+	th.wait(ctx, throttleEvery)
+	work(10*time.Millisecond, 10*time.Millisecond)
+	th.wait(ctx, throttleEvery)
+	if want := []time.Duration{90 * time.Millisecond}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+}
+
+// One directory can be most of a walk, so the throttle has to act inside it
+// and not only once it has all been read.
+func TestAHugeDirectoryIsPacedFromInside(t *testing.T) {
+	dir := t.TempDir()
+	const files = 2*throttleEvery + 500
+	for i := 0; i < files; i++ {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rest := 500
+	if runtime.GOOS != "windows" {
+		rest += 2 // "." and ".." are read too
+	}
+
+	rd := newDirReader()
+	var ticks []int
+	rd.tick = func(n int) error {
+		ticks = append(ticks, n)
+		return nil
+	}
+	entries := 0
+	seen, err := rd.read(cstring(dir), false, func(*dirEntry) { entries++ })
+	if err != nil || entries != files || seen != rest || !slices.Equal(ticks, []int{throttleEvery, throttleEvery}) {
+		t.Errorf("read %d entries, %d left over, ticks %v, err %v; want %d, %d and two ticks of %d",
+			entries, seen, ticks, err, files, rest, throttleEvery)
+	}
+
+	// A walk of it sleeps twice on the way through: 5 ms of CPU at 10% is
+	// owed 45 ms each time.
+	th, work, pauses := fakeThrottle(10)
+	w := &walker{maxDepth: 1, progress: new(atomic.Int64), pace: th, rd: rd}
+	used := th.used
+	th.used = func() time.Duration {
+		work(5*time.Millisecond, 5*time.Millisecond)
+		return used()
+	}
+	if _, err := w.walk(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	ms := time.Millisecond
+	if want := []time.Duration{45 * ms, 45 * ms}; !slices.Equal(*pauses, want) {
+		t.Errorf("pauses = %v, want %v", *pauses, want)
+	}
+
+	// Cancelled part-way through, it stops there.
+	ctx, cancel := context.WithCancel(context.Background())
+	th.sleep = func(context.Context, time.Duration) error {
+		cancel()
+		return ctx.Err()
+	}
+	if tree, err := w.walk(ctx, dir); tree != nil || !errors.Is(err, context.Canceled) {
+		t.Errorf("walk = %v, %v, want it cancelled", tree, err)
 	}
 }
 

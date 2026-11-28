@@ -18,6 +18,18 @@ import (
 // turns a routine 2MB read into a fake 100MB/s spike. Hold the previous rate.
 const minDT = 500 * time.Millisecond
 
+// Volume usage moves slowly, and statfs on a network mount that has gone away
+// can block for good with nothing able to cancel it. So it is read at most
+// once a minute, on its own goroutine, and a sample waits fsWait for it before
+// reporting the previous reading instead.
+const (
+	fsEvery = time.Minute
+	fsWait  = 2 * time.Second
+)
+
+// diskUsage is a variable so a test can stand in a statfs that never returns.
+var diskUsage = roots.DiskUsage
+
 // Reader owns the counter baselines every rate is measured against. One is
 // created per process; the mutex only ever guards against a REST handler
 // sampling at the same moment as the poller.
@@ -30,6 +42,11 @@ type Reader struct {
 	prevDisk counterPair
 	netRate  [2]float64
 	diskRate [2]float64
+
+	fsMu   sync.Mutex
+	fs     []Filesystem
+	fsAt   time.Time     // when the last volume read started
+	fsDone chan struct{} // set while one is in flight
 }
 
 type counterPair struct {
@@ -114,6 +131,8 @@ func (r *Reader) Prime() {
 
 // Sample takes one full reading of the host.
 func (r *Reader) Sample() Sample {
+	volumes := r.filesystems()
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -150,9 +169,48 @@ func (r *Reader) Sample() Sample {
 		Swap:        sw,
 		Network:     RxTx{RX: net[0], TX: net[1]},
 		DiskIO:      ReadWrite{Read: disk[0], Write: disk[1]},
-		Filesystems: r.Filesystems(),
+		Filesystems: volumes,
 		Uptime:      r.uptime(),
 	}
+}
+
+// filesystems is the volume usage a sample reports: a fresh reading when one
+// is due and comes back within fsWait, otherwise the last one there is.
+func (r *Reader) filesystems() []Filesystem {
+	r.fsMu.Lock()
+	if r.fsDone != nil || (!r.fsAt.IsZero() && time.Since(r.fsAt) < fsEvery) {
+		out := r.fs
+		r.fsMu.Unlock()
+		return orEmpty(out)
+	}
+	done := make(chan struct{})
+	r.fsDone, r.fsAt = done, time.Now()
+	r.fsMu.Unlock()
+
+	go func() {
+		list := r.Filesystems()
+		r.fsMu.Lock()
+		r.fs, r.fsDone = list, nil
+		r.fsMu.Unlock()
+		close(done)
+	}()
+	wait := time.NewTimer(fsWait)
+	defer wait.Stop()
+	select {
+	case <-done:
+	case <-wait.C:
+	}
+	r.fsMu.Lock()
+	defer r.fsMu.Unlock()
+	return orEmpty(r.fs)
+}
+
+// orEmpty keeps a list the browser iterates from going out as null.
+func orEmpty(list []Filesystem) []Filesystem {
+	if list == nil {
+		return []Filesystem{}
+	}
+	return list
 }
 
 // Filesystems reports usage for each storage root's volume. Roots that share a
@@ -163,7 +221,7 @@ func (r *Reader) Filesystems() []Filesystem {
 	out := make([]Filesystem, 0, len(list))
 	seen := make(map[string]bool, len(list))
 	for _, root := range list {
-		u, err := roots.DiskUsage(root.Path)
+		u, err := diskUsage(root.Path)
 		if err != nil || u.Total == 0 || seen[u.Volume] {
 			continue
 		}
