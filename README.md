@@ -34,10 +34,10 @@ what's going on, close it. When nobody is looking it does nothing at all, unless
 
 ## Features
 
-- 📊 **Processor** — overall and per-core utilisation, load average, temperature, network and disk throughput
+- 📊 **Processor** — overall and per-core utilisation, load average, how long work has been waiting on the CPU, disk or memory (Linux), temperature, network and disk throughput
 - 🧠 **Memory & volumes** — RAM, swap, and how full each drive is
 - 🗺 **Storage map** — a treemap of what is using your disk. Tap to drill in; a table below lists every folder and, on request, the largest files. Pin any folder by path
-- 🐳 **Containers** — CPU, memory, network and health for every Docker container, with each published port as a link
+- 🐳 **Containers** — CPU, memory, network and health for every Docker container, with each published port as a link. Restarts, out-of-memory kills, a failed exit code and a failing health check show up as small badges, and only when there is something to say
 - 🖥 **Linux and Windows** — one executable per platform, or a 10 MB Docker image
 - 🔒 **Private by default** — only this computer can open it until you say otherwise; then pick your LAN, your Tailscale network, or both
 - 😴 **Idles to zero** — with no browser open it stops reading stats, stops talking to Docker, and stops scanning disks
@@ -214,7 +214,7 @@ update is ~16 KB of JSON but about 2 KB on the wire.
 |---|---|
 | `GET /api/stream` | Live updates: vitals, containers and which folder is being measured |
 | `GET /api/vitals` | CPU, memory, swap, network, disk and volume figures |
-| `GET /api/containers` | Per-container stats |
+| `GET /api/containers` | Per-container stats, with restart count, out-of-memory flag, exit code and failing health-check streak where they apply |
 | `GET /api/storage` | One summary line per storage root |
 | `GET /api/storage/dir?root=0&path=home/you` | One folder, listed live; subfolders not measured yet come back `pending` and are queued |
 | `POST /api/storage/rescan?root=0&path=home/you` | Re-measures that folder's subfolders; needs the `X-Kanshi: 1` header |

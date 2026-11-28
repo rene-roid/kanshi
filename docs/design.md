@@ -142,6 +142,29 @@ again once a minute. A daemon that accepts the connection and then hangs gets fi
 interval, if longer) per tick, so the processor and memory cards keep updating, and the page says Docker did not
 answer. A container whose own stats call fails stays in the table with its figures shown as unknown.
 
+## Container history comes from a cache, not a request per tick
+
+The container listing has no memory: a service that crash-looped forty times overnight but has been "Up 20
+minutes" since looks perfectly healthy, and a container that ran out of memory looks like any other exit. The
+restart count, the OOM flag, the exit code and how long a health check has been failing are only in
+`GET /containers/{id}/json`, one request per container. Asking for 31 of them every tick would double the
+calls a sample makes, so each answer is kept by container ID and refreshed on a stagger:
+
+- **At once when the listing changes**: the state, a `Status` that no longer starts with "Up", or the health
+  word. The status text itself is not compared, because "Up 3 hours" changes every hour and means nothing.
+- **Otherwise about once a minute**, oldest first, with a tick inspecting at most a twelfth of the running
+  containers (rounded up, at least one). On 31 containers that is three requests a tick instead of 31. A container
+  seen for the first time queues the same way, so a freshly started kanshi on a large host fills its badges over
+  the first minute or two. One that has exited is inspected once, then only when its listing changes.
+- **Through the same concurrency limit and inside the same per-tick timeout** as the stats calls. An inspect
+  that fails or misses the tick leaves the previous answer in place and is tried again on the next one.
+
+An entry goes when its container leaves the listing, not when it stops, since the exit code is what a stopped
+container has to show. Nothing runs while nobody is watching, because all of it happens inside a tick.
+
+Only numbers and flags are read. The health check's own output and the daemon's error text are not decoded at
+all: there is no login, and a check that curls a URL can print one with a token in it.
+
 ## Reading the host cheaply
 
 Each live tick reads a handful of kernel counters. On Linux the `/proc` files stay open and are re-read with
@@ -149,6 +172,16 @@ Each live tick reads a handful of kernel counters. On Linux the `/proc` files st
 CPU temperature sensor is located once, not searched for every tick, and the sets of physical disks and network
 adapters are refreshed once a minute. A full sample takes about **0.14 ms and 10 small allocations**, down from
 3.1 ms and 600.
+
+On Linux the processor card also says whether anything is waiting, from `/proc/pressure/{cpu,io,memory}`, which
+load average only hints at: load 6 on four cores can be fine, while memory stalling a few percent of the time
+never is. The files are read like the others, and what is shown is the share of wall time stalled over the last
+tick, from the kernel's `total=` microsecond counters rather than its ten-second average, so the window matches
+every other rate on the page. The three reads cost about 11 µs and the parse allocates nothing; the one allocation
+per tick is the result, which is published and so cannot be reused. Only "full" stalls on disk and memory (every
+task waiting, nothing getting done) are flagged, at 5% and 20%. CPU "some" is shown plain: a busy but healthy
+four-core host sits at 40 to 60% there, and painting that amber all day would tell nobody anything. Where the
+kernel has no pressure files, or boots with `psi=0`, and on Windows, the row is left out, as load average is.
 
 Volume usage is read once a minute too, on its own goroutine. A network mount that has gone away can hang `statfs`
 for good, and nothing can cancel it, so a tick waits two seconds for a fresh reading and otherwise shows the last
