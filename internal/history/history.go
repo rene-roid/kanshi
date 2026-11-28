@@ -129,11 +129,13 @@ func (s *Store) Add(at time.Time, cpu, mem float64, frame []byte) error {
 	fmt.Fprintf(&line, "%d\t%.1f\t%.1f\t", t, cpu, mem)
 	line.Write(frame)
 	line.WriteByte('\n')
-	if _, err := s.gz.Write(line.Bytes()); err != nil {
-		return err
+	_, err := s.gz.Write(line.Bytes())
+	if err == nil {
+		// Flushed per record so readers see it now and a crash loses at most it.
+		err = s.gz.Flush()
 	}
-	// Flushed per record so readers see it now and a crash loses at most it.
-	if err := s.gz.Flush(); err != nil {
+	if err != nil {
+		s.abandonSegment()
 		return err
 	}
 	s.points = append(s.points, Point{T: t, CPU: float32(cpu), Mem: float32(mem)})
@@ -163,6 +165,18 @@ func (s *Store) closeSegment() {
 	if err := s.gz.Close(); err != nil {
 		s.logf("history: %v", err)
 	}
+	if err := s.f.Close(); err != nil {
+		s.logf("history: %v", err)
+	}
+	s.f, s.gz = nil, nil
+}
+
+// abandonSegment drops a segment a write failed on. A gzip writer keeps its
+// first error for good, so after a full disk every later record in the hour
+// would fail with it, space freed or not. The next record starts a new file
+// instead, and the torn tail of this one reads like a crash's. Called with mu
+// held.
+func (s *Store) abandonSegment() {
 	if err := s.f.Close(); err != nil {
 		s.logf("history: %v", err)
 	}
