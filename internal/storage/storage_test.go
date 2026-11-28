@@ -3,9 +3,11 @@ package storage
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -359,6 +361,54 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	s.enqueue([]job{j(xa), j(xb)}, true)
 	if got := keys(); len(got) != 2 || got[0] != x || got[1] != y {
 		t.Errorf("queue = %v, want x then y and nothing inside x", got)
+	}
+}
+
+// A folder with tens of thousands of subfolders queues them all at once, and
+// queues them again every time the page re-reads it. Both happen under the
+// lock Status takes on every live frame.
+func TestQueueingAWideFolderIsNotQuadratic(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	const n = 20000
+	jobs := make([]job, n)
+	for i := range jobs {
+		p := filepath.Join("/wide", fmt.Sprintf("d%05d", i))
+		jobs[i] = job{path: p, key: roots.Key(p)}
+	}
+	started := time.Now()
+	s.enqueue(jobs, false)
+	s.enqueue(jobs, false)
+	// The same folders, now urgent: all of them move up front, in order.
+	s.enqueue(jobs[n/2:], true)
+	if took := time.Since(started); took > 2*time.Second {
+		t.Errorf("queueing %d folders three times took %v", n, took)
+	}
+	if st := s.Status(); st.Queued != n || !st.Scanning {
+		t.Errorf("status = %+v, want %d queued", st, n)
+	}
+	if first, last := s.queue[0].path, s.queue[n-1].path; first != jobs[n/2].path || last != jobs[n/2-1].path {
+		t.Errorf("queue runs from %s to %s, want the urgent half first", first, last)
+	}
+
+	// One walk of the folder they are all in replaces every one of them.
+	wide := filepath.Join("/wide")
+	s.enqueue([]job{{path: wide, key: roots.Key(wide)}}, true)
+	if st := s.Status(); st.Queued != 1 || len(s.queued) != 1 {
+		t.Errorf("status = %+v with %d keys, want only the parent queued", st, len(s.queued))
+	}
+}
+
+func TestParentKey(t *testing.T) {
+	sep := roots.Sep
+	root := roots.Key(string(filepath.Separator))
+	deep := root + "a" + sep + "b:" + sep + "c"
+	var got []string
+	for key, ok := deep, true; ok; key, ok = parentKey(key) {
+		got = append(got, key)
+	}
+	want := []string{deep, root + "a" + sep + "b:", root + "a", root}
+	if !slices.Equal(got, want) {
+		t.Errorf("ancestors of %s = %q, want %q", deep, got, want)
 	}
 }
 

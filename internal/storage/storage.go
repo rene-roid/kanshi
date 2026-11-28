@@ -120,8 +120,11 @@ type Scanner struct {
 	cache *cache
 	logf  func(string, ...any)
 
-	mu        sync.Mutex
-	queue     []job // most urgent first
+	mu    sync.Mutex
+	queue []job // most urgent first
+	// The keys in queue, so whether a folder is covered by something queued
+	// is a lookup per ancestor rather than a pass over the queue.
+	queued    map[string]struct{}
 	current   *job
 	updatedAt *float64
 	err       *string
@@ -140,7 +143,7 @@ type Scanner struct {
 // New loads the cache at cfg.StorageCache. A cache that cannot be written is
 // not fatal: sizes are then kept in memory, and walked again after a restart.
 func New(cfg config.Config, r *roots.Resolver, logf func(string, ...any)) *Scanner {
-	s := &Scanner{cfg: cfg, roots: r, logf: logf, wake: make(chan struct{}, 1)}
+	s := &Scanner{cfg: cfg, roots: r, logf: logf, queued: map[string]struct{}{}, wake: make(chan struct{}, 1)}
 	c, err := openCache(cfg.StorageCache)
 	if err != nil {
 		logf("storage cache %s: %v — folder sizes will not survive a restart", cfg.StorageCache, err)
@@ -399,37 +402,88 @@ func (s *Scanner) job(dir, name string) job {
 // being walked is left to that walk, and queued folders inside a new one are
 // dropped in its favour. Urgent jobs, the ones a listing is waiting on, go to
 // the front, and so does a queued folder that already covers one.
+//
+// A folder with twenty thousand subfolders queues them all in one call, under
+// the lock every live frame takes, so each job costs a few map lookups (its
+// ancestors against the queued keys) and the queue is rebuilt once per call.
 func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	if len(jobs) == 0 {
 		return
 	}
 	s.mu.Lock()
-	var head []job
+	currentKey := ""
+	if s.current != nil {
+		currentKey = s.current.key
+	}
+	// What this call puts in the queue, in the order given. A folder that was
+	// already queued and only moves up front is a bare key here, filled in
+	// from the queue below.
+	var batch []job
+	added := map[string]struct{}{}
+	moved := map[string]int{}
 	for _, j := range jobs {
-		if s.current != nil && roots.Within(s.current.key, j.key) {
-			continue
-		}
-		// An earlier job in this batch may already have been moved up front
-		// for a folder that covers this one too.
-		if coveredBy(head, j.key) >= 0 {
-			continue
-		}
-		if covered := coveredBy(s.queue, j.key); covered >= 0 {
-			if urgent {
-				head = append(head, s.queue[covered])
-				s.queue = append(s.queue[:covered], s.queue[covered+1:]...)
+		// Nothing queued is inside anything else queued, so at most one
+		// queued folder covers this one.
+		cover, covered := j.key, true
+		for covered && cover != currentKey {
+			if _, queued := s.queued[cover]; queued {
+				break
 			}
+			cover, covered = parentKey(cover)
+		}
+		if !covered {
+			s.queued[j.key] = struct{}{}
+			added[j.key] = struct{}{}
+			batch = append(batch, j)
 			continue
 		}
-		s.queue = without(s.queue, j.key)
-		head = without(head, j.key)
-		if urgent {
-			head = append(head, j)
-		} else {
-			s.queue = append(s.queue, j)
+		if !urgent || cover == currentKey {
+			continue
+		}
+		_, isNew := added[cover]
+		if _, isMoved := moved[cover]; !isNew && !isMoved {
+			moved[cover] = len(batch)
+			batch = append(batch, job{key: cover})
 		}
 	}
-	s.queue = append(head, s.queue...)
+	if len(batch) == 0 {
+		s.mu.Unlock()
+		return
+	}
+
+	// A walk of a new folder makes the ones inside it redundant, queued
+	// before or in this same call.
+	redundant := func(key string) bool {
+		for key, ok := parentKey(key); ok; key, ok = parentKey(key) {
+			if _, in := added[key]; in {
+				return true
+			}
+		}
+		return false
+	}
+	kept := s.queue[:0]
+	for _, q := range s.queue {
+		if redundant(q.key) {
+			delete(s.queued, q.key)
+		} else if i, ok := moved[q.key]; ok {
+			batch[i] = q
+		} else {
+			kept = append(kept, q)
+		}
+	}
+	fresh := batch[:0]
+	for _, j := range batch {
+		if _, isNew := added[j.key]; isNew && redundant(j.key) {
+			delete(s.queued, j.key)
+		} else if _, still := s.queued[j.key]; still {
+			fresh = append(fresh, j)
+		}
+	}
+	if urgent {
+		s.queue = append(fresh, kept...)
+	} else {
+		s.queue = append(kept, fresh...)
+	}
 	s.mu.Unlock()
 	select {
 	case s.wake <- struct{}{}:
@@ -437,26 +491,19 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 	}
 }
 
-// coveredBy returns the index of the first job in list that key is inside, or
-// -1.
-func coveredBy(list []job, key string) int {
-	for i, q := range list {
-		if roots.Within(q.key, key) {
-			return i
-		}
+// parentKey cuts a cache key at its last separator, and reports false for a
+// volume root, which has nothing above it. Keys are already in roots.Key
+// form, so there is nothing to clean.
+func parentKey(key string) (string, bool) {
+	i := strings.LastIndexByte(key, pathSep)
+	if i < 0 || i == len(key)-1 {
+		return "", false
 	}
-	return -1
-}
-
-// without drops the jobs inside key, which a walk of key makes redundant.
-func without(list []job, key string) []job {
-	kept := list[:0]
-	for _, q := range list {
-		if !roots.Within(key, q.key) {
-			kept = append(kept, q)
-		}
+	// "/" and `c:\` keep their separator.
+	if i == 0 || (pathSep == '\\' && i == 2 && key[1] == ':') {
+		i++
 	}
-	return kept
+	return key[:i], true
 }
 
 // next takes the most urgent job off the queue, or reports that there is
@@ -471,6 +518,7 @@ func (s *Scanner) next() (job, bool) {
 	}
 	j := s.queue[0]
 	s.queue = s.queue[1:]
+	delete(s.queued, j.key)
 
 	var total int64
 	if c, ok := s.cache.get(j.key); ok {
