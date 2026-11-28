@@ -61,6 +61,7 @@ type dirReader struct {
 	buf   []byte
 	st    syscall.Stat_t
 	entry dirEntry
+	stats int // entries stat'ed so far, which is most of what a read costs
 
 	// tick, when set, is told about every throttleEvery entries as they are
 	// read, so a walk can pace itself inside one huge directory. An error
@@ -110,6 +111,7 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 			if len(name) == 0 || (name[0] == '.' && (len(name) == 1 || (len(name) == 2 && name[1] == '.'))) {
 				continue
 			}
+			r.stats++
 			if statAt(fd, path, name, &r.st) != nil {
 				continue
 			}
@@ -131,6 +133,48 @@ func (r *dirReader) read(path []byte, _ bool, visit func(*dirEntry)) (int, error
 		}
 	}
 	return seen, nil
+}
+
+// lookup finds the folder called seg in dir and returns the filesystem it is
+// on. It reads names only: a path through a folder of a million files is
+// resolved without a stat for each of them, and the one entry that matches is
+// stat'ed to check it is a real directory. That stat is also what settles an
+// entry on a filesystem that reports no d_type.
+func (r *dirReader) lookup(dir []byte, seg string) (name string, dev uint64, ok bool) {
+	if seg == "." || seg == ".." {
+		return "", 0, false
+	}
+	fd, err := openDir(dir)
+	if err != nil {
+		return "", 0, false
+	}
+	defer syscall.Close(fd)
+	for {
+		n, err := syscall.Getdents(fd, r.buf)
+		if err != nil || n <= 0 {
+			return "", 0, false
+		}
+		for off := 0; off < n; {
+			reclen := int(*(*uint16)(unsafe.Pointer(&r.buf[off+direntReclen])))
+			typ := r.buf[off+direntType]
+			entry := r.buf[off+direntName : off+reclen]
+			off += reclen
+			if end := indexNUL(entry); end >= 0 {
+				entry = entry[:end]
+			}
+			if string(entry) != seg {
+				continue
+			}
+			if typ != syscall.DT_DIR && typ != syscall.DT_UNKNOWN {
+				return "", 0, false
+			}
+			r.stats++
+			if statAt(fd, dir, entry, &r.st) != nil || r.st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+				return "", 0, false
+			}
+			return seg, uint64(r.st.Dev), true
+		}
+	}
 }
 
 // openDir opens a directory by a path that is followed by a NUL in its

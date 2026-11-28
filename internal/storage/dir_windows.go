@@ -147,6 +147,18 @@ func (r *dirReader) read(path []byte, dedupe bool, visit func(*dirEntry)) (int, 
 	return seen, nil
 }
 
+// lookup finds the folder called seg in dir, as the disk spells it. It reads
+// the directory the ordinary way: attributes arrive with the names here, so
+// unlike on Linux there is no stat per sibling to save.
+func (r *dirReader) lookup(dir []byte, seg string) (name string, dev uint64, ok bool) {
+	_, err := r.read(dir, false, func(e *dirEntry) {
+		if !ok && e.dir && sameName(string(e.name), seg) {
+			name, ok = string(e.name), true
+		}
+	})
+	return name, 0, ok && err == nil
+}
+
 func (r *dirReader) visit(name []uint16, rec []byte, dedupe bool, seen *int, visit func(*dirEntry)) {
 	if len(name) == 1 && name[0] == '.' || len(name) == 2 && name[0] == '.' && name[1] == '.' {
 		return

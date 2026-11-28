@@ -226,14 +226,14 @@ type opened struct {
 }
 
 // open resolves rel ("home/yuuki", or "" for the root itself) under root
-// number rootIdx by reading each directory on the way down, so a path can
-// only name what a walk would reach: no "..", no links, nothing excluded and
-// no other filesystem. A path that has since disappeared resolves to its
+// number rootIdx by looking each name up in the directory above it, so a path
+// can only name what a walk would reach: no "..", no links, nothing excluded
+// and no other filesystem. A path that has since disappeared resolves to its
 // deepest surviving ancestor instead.
 //
-// The directory it ends at is read once, and nothing in it is kept but the
-// names of its subfolders. Its files are shown to file as they go by, which
-// may be nil.
+// Only the directory it ends at is read in full, once, and nothing in it is
+// kept but the names of its subfolders. Its files are shown to file as they
+// go by, which may be nil.
 func (s *Scanner) open(rd *dirReader, rootIdx int, rel string, file func(*dirEntry)) (*opened, bool) {
 	list := s.rootDirs()
 	if rootIdx < 0 || rootIdx >= len(list) {
@@ -266,8 +266,8 @@ func (s *Scanner) open(rd *dirReader, rootIdx int, rel string, file func(*dirEnt
 				if file != nil {
 					file(e)
 				}
-			} else if o.walkable(o.dir, e) {
-				o.subdirs = append(o.subdirs, string(e.name))
+			} else if name := string(e.name); o.enters(name, e.dev) {
+				o.subdirs = append(o.subdirs, name)
 			}
 		})
 		if err == nil {
@@ -284,24 +284,17 @@ func (s *Scanner) open(rd *dirReader, rootIdx int, rel string, file func(*dirEnt
 	}
 }
 
-// walkable reports whether a walk of dir would enter e.
-func (o *opened) walkable(dir string, e *dirEntry) bool {
-	if !e.dir || e.dev != o.dev {
-		return false
-	}
-	return len(o.excluded) == 0 || !o.excluded[roots.Key(joinPath(dir, string(e.name)))]
+// enters reports whether a walk of o.dir would enter the folder in it called
+// name, which is on filesystem dev.
+func (o *opened) enters(name string, dev uint64) bool {
+	return dev == o.dev && (len(o.excluded) == 0 || !o.excluded[roots.Key(joinPath(o.dir, name))])
 }
 
 // find looks in o.dir for a folder called seg that a walk would enter, and
 // returns its name as the disk spells it.
 func (o *opened) find(rd *dirReader, seg string) (string, bool) {
-	name, found := "", false
-	_, err := rd.read(cstring(o.dir), false, func(e *dirEntry) {
-		if !found && sameName(string(e.name), seg) && o.walkable(o.dir, e) {
-			name, found = string(e.name), true
-		}
-	})
-	return name, found && err == nil
+	name, dev, ok := rd.lookup(cstring(o.dir), seg)
+	return name, ok && o.enters(name, dev)
 }
 
 // List reads one directory and sizes its subfolders from the cache, queueing
