@@ -707,6 +707,9 @@
     }
     if (rootIndex >= snap.roots.length) { rootIndex = 0; segs = []; }
     renderRootBar(rootIndex);
+    // Hidden since the request went out: listing now would queue walks for
+    // nobody. Coming back to the tab loads it like a fresh page.
+    if (document.hidden) return;
     // Re-read the folder on screen, or the one a click is still opening, so a
     // walk finishing in the background neither kicks the user back to the root
     // nor overtakes their click with the folder they just left.
@@ -1108,8 +1111,7 @@
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) { disconnect(); setConn("down", "paused"); return; }
     connect();
-    loadStorage();
-    loadTimeline();
+    loadPage();
   });
 
   /* ── network access ─────────────────────────────────────────────────── */
@@ -1193,7 +1195,14 @@
     localStorage.setItem("kanshi-theme", next);
   });
 
+  // What a fresh page asks for besides the stream. A tab opened in the
+  // background asks for nothing until it is first shown: listing a folder
+  // queues walks, and nobody is looking at the answer.
+  function loadPage() {
+    loadStorage();
+    loadTimeline();
+  }
+
   connect();
-  loadStorage();
-  loadTimeline();
+  if (!document.hidden) loadPage();
 })();
