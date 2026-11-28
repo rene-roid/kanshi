@@ -317,6 +317,7 @@
   let navToken = 0;       // drops a slow response that a newer click overtook
   let navWant = null;     // the folder still loading, so a refresh goes there too
   let hint = "";          // the status last written to #tm-focus
+  let lastDir = null;     // the listing's query and body as last drawn
 
   // #tm-focus also carries hover text, so it is not a live region itself;
   // only a status worth hearing goes to the hidden one beside it.
@@ -386,11 +387,13 @@
   async function navigate(root, path, keepShown, background) {
     const token = ++navToken;
     navWant = { root: root, path: path, keepShown: keepShown };
-    let l;
+    const query = dirQuery(root, path);
+    let l, text;
     try {
-      const res = await fetch("/api/storage/dir?" + dirQuery(root, path));
+      const res = await fetch("/api/storage/dir?" + query);
       if (!res.ok) throw new Error("HTTP " + res.status);
-      l = await res.json();
+      text = await res.text();
+      l = JSON.parse(text);
     } catch (err) {
       if (token === navToken) {
         navWant = null;
@@ -400,6 +403,13 @@
     }
     if (token !== navToken) return;
     navWant = null;
+    // Nothing changed under the folder on screen: redrawing would only throw
+    // away the hover text and the focused tile.
+    if (background && lastDir && lastDir.query === query && lastDir.text === text) {
+      renderMeta();
+      return;
+    }
+    lastDir = { query: query, text: text };
     if (root !== rootIndex) renderRootBar(root);
     rootIndex = root;
     segs = l.path ? l.path.split("/") : [];
@@ -691,6 +701,7 @@
 
   let storageFailed = false;
   async function loadStorage() {
+    reloadAt = Date.now();
     let snap;
     try { snap = await getJSON("/api/storage"); } catch (err) {
       const msg = "Could not load the storage map: " + err.message;
@@ -699,6 +710,7 @@
       return;
     }
     storage = snap;
+    synced = { at: snap.updated_at, error: snap.error || null };
     $("#pinform-input").placeholder = windowsPaths() ? "C:\\Users\\you\\Downloads" : "/mnt/data/media/movies";
     renderScanStatus();
     if (!snap.roots || !snap.roots.length) {
@@ -719,16 +731,26 @@
 
   // Every live frame carries the walk queue's status, so the progress bar
   // moves without any polling, and the folder on screen is only re-read once
-  // a walk completes.
+  // a walk completes. A queue finishes walks back to back, so those re-reads
+  // are held to one per RELOAD_GAP.
+  const RELOAD_GAP = 2000;
+  let synced = null;      // the walk stamp and error the listing on screen was read at
+  let reloadAt = 0, reloadTimer = null;
+  function reloadStorage() {
+    if (reloadTimer) return;
+    reloadTimer = setTimeout(() => { reloadTimer = null; loadStorage(); },
+      Math.max(0, reloadAt + RELOAD_GAP - Date.now()));
+  }
+
   function onScanStatus(st) {
     if (!storage) {   // the first load is still in flight and will carry this, or it failed
       if (storageFailed) { storageFailed = false; loadStorage(); }
       return;
     }
-    const finished = st.updated_at !== storage.updated_at || (st.error || null) !== (storage.error || null);
-    ["scanning", "current", "queued", "progress", "updated_at", "error"].forEach((k) => { storage[k] = st[k]; });
+    const finished = st.updated_at !== synced.at || (st.error || null) !== synced.error;
+    ["scanning", "current", "queued", "progress", "error"].forEach((k) => { storage[k] = st[k]; });
     renderScanStatus();
-    if (finished) loadStorage();
+    if (finished) reloadStorage();
   }
 
   // Re-walks the subfolders of the folder on screen. The walks run in the
