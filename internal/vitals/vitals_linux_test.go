@@ -2,6 +2,7 @@ package vitals
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -74,15 +75,21 @@ func TestPressureIsADeltaOverTheTick(t *testing.T) {
 	}
 
 	// A second later the kernel's totals have moved by these many microseconds.
-	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
+	// The baseline is stepped back after the files are written, so the time
+	// writing them takes is not part of the window.
 	writePressure(t, dir, 1_390_000, 600_000, 150_000, 20_000, 5_000)
+	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
 	p := r.pressure()
 	if p == nil {
 		t.Fatal("no pressure after a full tick")
 	}
 	want := Pressure{CPU: 39, IO: 10, IOFull: 5, Mem: 2, MemFull: 0.5}
-	if *p != want {
-		t.Errorf("pressure = %+v, want %+v", *p, want)
+	got := [5]float64{p.CPU, p.IO, p.IOFull, p.Mem, p.MemFull}
+	for i, w := range [5]float64{want.CPU, want.IO, want.IOFull, want.Mem, want.MemFull} {
+		if math.Abs(got[i]-w) > 0.2 {
+			t.Errorf("pressure = %+v, want %+v", *p, want)
+			break
+		}
 	}
 
 	// A reading moments later has nothing to divide by and repeats the last one.
@@ -93,8 +100,8 @@ func TestPressureIsADeltaOverTheTick(t *testing.T) {
 
 	// A counter that went backwards (the kernel restarted its books) reads zero
 	// rather than a huge number, and a stall longer than the tick cannot pass 100.
-	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
 	writePressure(t, dir, 100, 100, 100, 100, 100)
+	r.sys.psi.at = r.sys.psi.at.Add(-time.Second)
 	if p := r.pressure(); p == nil || *p != (Pressure{}) {
 		t.Errorf("after a counter reset = %+v, want zeros", p)
 	}
