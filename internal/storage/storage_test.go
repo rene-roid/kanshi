@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -214,6 +215,92 @@ func TestSizesSurviveARestart(t *testing.T) {
 	}
 	if st := s.Status(); st.Scanning {
 		t.Errorf("nothing should be walked again: %+v", st)
+	}
+}
+
+// Writing the cache is the whole file every time, so a queue of walks writes
+// it when it runs dry, and once a minute until then.
+func TestTheCacheIsSavedOncePerDrain(t *testing.T) {
+	root := fixture(t)
+	db := filepath.Join(t.TempDir(), "cache", "storage.cache")
+	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
+	defer s.Close()
+	s.cfg.StorageMinRescan = 0
+	onDisk := func() (int64, bool) {
+		c, err := openCache(db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, ok := c.get(roots.Key(filepath.Join(root, "a")))
+		return a.size, ok
+	}
+	walkNext := func(w *walker) {
+		j, ok := s.next()
+		if !ok {
+			t.Fatal("nothing queued")
+		}
+		s.walkOne(context.Background(), w, j)
+	}
+
+	if st, _ := s.Rescan(0, ""); st.Queued != 2 {
+		t.Fatalf("status = %+v, want a and nested queued", st)
+	}
+	w := s.newWalker()
+	s.saved = time.Now()
+	walkNext(w)
+	if st := s.Status(); st.Queued != 1 || st.UpdatedAt == nil {
+		t.Fatalf("status = %+v, want one walk done and one queued", st)
+	}
+	if _, ok := onDisk(); ok {
+		t.Error("the cache was written after one walk, with another still queued")
+	}
+	// A long queue is saved along the way.
+	s.saved = time.Now().Add(-2 * saveEvery)
+	walkNext(w)
+	if size, _ := onDisk(); size != sizeA+sizeDeep {
+		t.Errorf("a minute into a queue, a is %d on disk, want %d", size, sizeA+sizeDeep)
+	}
+
+	write(t, filepath.Join(root, "a", "more.bin"), sizeA)
+	s.Rescan(0, "")
+	s.drain(context.Background())
+	if size, _ := onDisk(); size != 2*sizeA+sizeDeep {
+		t.Errorf("after the queue drained, a is %d on disk, want %d", size, 2*sizeA+sizeDeep)
+	}
+}
+
+func TestAFailedSaveShowsInTheStatus(t *testing.T) {
+	root := fixture(t)
+	dir := filepath.Join(t.TempDir(), "cache")
+	db := filepath.Join(dir, "storage.cache")
+	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
+	defer s.Close()
+
+	// With its folder gone, there is nowhere to write the temporary file.
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	list(t, s, 0, "")
+	if st := s.Status(); st.Error == nil || !strings.HasPrefix(*st.Error, "storage cache: ") {
+		t.Fatalf("status = %+v, want the failed save reported", st)
+	}
+
+	// The next drain tries again, and the sizes walked meanwhile go with it.
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.StorageMinRescan = 0
+	s.Rescan(0, "")
+	s.drain(context.Background())
+	if st := s.Status(); st.Error != nil {
+		t.Errorf("status = %+v, want the error cleared", st)
+	}
+	c, err := openCache(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nested, _ := c.get(roots.Key(filepath.Join(root, "nested"))); nested.size != sizeNested {
+		t.Errorf("nested is %d on disk, want %d", nested.size, sizeNested)
 	}
 }
 

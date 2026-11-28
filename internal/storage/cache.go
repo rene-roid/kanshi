@@ -32,7 +32,7 @@ type sized struct {
 //
 // It is small enough to keep in memory whole (one entry per folder, a few
 // thousand for all of / on the homeserver), and is written back to one file
-// after each walk rather than entry by entry.
+// when the walk queue runs dry rather than entry by entry.
 type cache struct {
 	path string // "" keeps it in memory only
 
@@ -163,8 +163,8 @@ func (c *cache) children(dir string) map[string]sized {
 	return out
 }
 
-// put records one folder's size. It is saved with the next walk or on close:
-// a listing can always work it out again.
+// put records one folder's size. It is saved with the next batch of walks or
+// on close: a listing can always work it out again.
 func (c *cache) put(key string, s sized) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -183,14 +183,17 @@ func (c *cache) set(key string, s sized) {
 	c.dirty = true
 }
 
-// store replaces everything cached at and below key with one walk's result,
-// and saves the cache. Entries below the walk's depth are dropped rather than
-// kept: they predate it, and a folder with no entry is simply walked again
-// when it is opened. Other roots inside key are left alone, since the walk
-// may not have entered them: /mnt/data is its own root, on its own
-// filesystem, under /.
-func (c *cache) store(key string, t *tree, at time.Time, rootKeys []string) error {
+// store replaces everything cached at and below key with one walk's result.
+// Entries below the walk's depth are dropped rather than kept: they predate
+// it, and a folder with no entry is simply walked again when it is opened.
+// Other roots inside key are left alone, since the walk may not have entered
+// them: /mnt/data is its own root, on its own filesystem, under /.
+//
+// Nothing is written here. Writing is the whole file every time, and a wide
+// folder finishes thousands of walks in a row.
+func (c *cache) store(key string, t *tree, at time.Time, rootKeys []string) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.deleteSubtree(key, rootKeys)
 	// Breadth-first order puts every parent before its children, so each
 	// node's key is known by the time its children need it.
@@ -202,8 +205,6 @@ func (c *cache) store(key string, t *tree, at time.Time, rootKeys []string) erro
 		}
 		c.set(keys[i], sized{size: n.size, unreadable: int(n.unreadable), at: at})
 	}
-	c.mu.Unlock()
-	return c.save()
 }
 
 // prune forgets the subfolders of dir that are no longer there, so a folder

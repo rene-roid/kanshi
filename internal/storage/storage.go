@@ -129,6 +129,9 @@ type Scanner struct {
 	updatedAt *float64
 	err       *string
 
+	// When the cache last went to disk. Only the walk thread touches it.
+	saved time.Time
+
 	// progressDone changes once per directory, far more often than anything
 	// else here, so it and its total are plain atomics rather than going
 	// through mu, which every live frame takes.
@@ -153,7 +156,7 @@ func New(cfg config.Config, r *roots.Resolver, logf func(string, ...any)) *Scann
 	return s
 }
 
-// Close saves what listings added to the cache since the last walk.
+// Close saves what the cache has learnt since it was last written.
 func (s *Scanner) Close() error { return s.cache.close() }
 
 // Status returns the queue's state plus a live progress estimate for the
@@ -543,7 +546,7 @@ func (s *Scanner) Loop(ctx context.Context) {
 	}
 }
 
-// drain walks until the queue is empty.
+// drain walks until the queue is empty, then saves the cache.
 //
 // Linux applies setpriority(PRIO_PROCESS) and ioprio_set to the calling
 // thread, and Windows' background mode is per thread too, so the goroutine is
@@ -556,16 +559,12 @@ func (s *Scanner) drain(ctx context.Context) {
 		defer close(done)
 		runtime.LockOSThread()
 		deprioritise()
-		w := &walker{
-			maxDepth: s.cfg.TreeDepth,
-			excluded: s.excludes(),
-			progress: &s.progressDone,
-			pace:     newThrottle(s.cfg.StorageCPU),
-			rd:       newDirReader(),
-		}
+		w := s.newWalker()
+		s.saved = time.Now()
 		for ctx.Err() == nil {
 			j, ok := s.next()
 			if !ok {
+				s.save()
 				return
 			}
 			s.walkOne(ctx, w, j)
@@ -581,6 +580,35 @@ func (s *Scanner) drain(ctx context.Context) {
 	debug.FreeOSMemory()
 }
 
+func (s *Scanner) newWalker() *walker {
+	return &walker{
+		maxDepth: s.cfg.TreeDepth,
+		excluded: s.excludes(),
+		progress: &s.progressDone,
+		pace:     newThrottle(s.cfg.StorageCPU),
+		rd:       newDirReader(),
+	}
+}
+
+// A queue long enough to take this long is saved along the way, so a crash
+// or a power cut costs a minute of walking and not all of it.
+const saveEvery = time.Minute
+
+// save writes the cache out. A failure goes where the page will show it, and
+// the cache stays marked as changed, so the next save tries again.
+func (s *Scanner) save() {
+	err := s.cache.save()
+	s.saved = time.Now()
+	s.mu.Lock()
+	if err != nil {
+		msg := "storage cache: " + err.Error()
+		s.err = &msg
+	} else {
+		s.err = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 	started := time.Now()
 	t, err := w.walk(ctx, j.path)
@@ -593,7 +621,10 @@ func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 		// for it again and again.
 		t = &tree{nodes: []*dirNode{{name: baseName(j.path), unreadable: 1}}}
 	}
-	err = s.cache.store(j.key, t, started, s.rootKeys())
+	s.cache.store(j.key, t, started, s.rootKeys())
+	if time.Since(s.saved) > saveEvery {
+		s.save()
+	}
 
 	at := float64(time.Now().UnixNano()) / 1e9
 	s.mu.Lock()
@@ -601,12 +632,6 @@ func (s *Scanner) walkOne(ctx context.Context, w *walker, j job) {
 	// walk went too deep to cache has to be queued, not left to it.
 	s.current = nil
 	s.updatedAt = &at
-	if err != nil {
-		msg := "storage cache: " + err.Error()
-		s.err = &msg
-	} else {
-		s.err = nil
-	}
 	s.mu.Unlock()
 }
 
