@@ -2,6 +2,7 @@ package vitals
 
 import (
 	"testing"
+	"time"
 
 	"github.com/rene-roid/kanshi/internal/roots"
 )
@@ -10,10 +11,10 @@ import (
 // parse, against the whole-sample figure BenchmarkSample gives.
 func BenchmarkPressure(b *testing.B) {
 	r := New(roots.NewResolver([]string{"auto"}, ""))
-	r.pressure()
+	r.pressure(time.Now())
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		rewindPressure(r)
-		r.pressure()
+		r.pressure(time.Now())
 	}
 }

@@ -548,9 +548,8 @@ type psiState struct {
 // that matches nothing else on the page, so the totals are differenced over
 // the tick instead, like every other rate. The first reading only sets the
 // baseline, and a window too short to divide by repeats the last answer.
-func (r *Reader) pressure() *Pressure {
+func (r *Reader) pressure(now time.Time) *Pressure {
 	s := &r.sys
-	now := time.Now()
 	if now.Before(s.psi.nextTry) {
 		return nil
 	}
