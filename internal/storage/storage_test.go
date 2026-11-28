@@ -1105,7 +1105,9 @@ func TestOpenedFoldersAreKeptFreshInTheBackground(t *testing.T) {
 			if q.kind != background {
 				t.Errorf("%s is queued as %d, want a background walk", q.label, q.kind)
 			}
-			out = append(out, filepath.ToSlash(strings.TrimPrefix(q.path, root)))
+			// By key: Windows keeps only lower-cased names in the cache, so a
+			// background walk's path is lower-cased too.
+			out = append(out, filepath.ToSlash(strings.TrimPrefix(q.key, roots.Key(root))))
 		}
 		return out
 	}
