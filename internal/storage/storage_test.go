@@ -278,8 +278,12 @@ func TestAFailedSaveShowsInTheStatus(t *testing.T) {
 	s := New(testConfig(root, db), roots.NewResolver([]string{root}, ""), t.Logf)
 	defer s.Close()
 
-	// With its folder gone, there is nowhere to write the temporary file.
+	// With a file where its folder was, there is nowhere to write the
+	// temporary file, and the index cannot make the folder again either.
 	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	list(t, s, 0, "")
@@ -288,6 +292,9 @@ func TestAFailedSaveShowsInTheStatus(t *testing.T) {
 	}
 
 	// The next drain tries again, and the sizes walked meanwhile go with it.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}

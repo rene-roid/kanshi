@@ -35,11 +35,12 @@ type tree struct {
 // its name belong to the reader, and are only valid while the reader is
 // showing them to its caller.
 type dirEntry struct {
-	name []byte
-	dir  bool
-	dev  uint64 // directories: the filesystem, so the walk never crosses into another
-	size int64  // files: bytes allocated on disk
-	key  uint64 // files that may have other hard links: counted once per key
+	name  []byte
+	dir   bool
+	dev   uint64 // directories: the filesystem, so the walk never crosses into another
+	stamp stamp  // directories: what the next walk compares to see nothing changed in it
+	size  int64  // files: bytes allocated on disk
+	key   uint64 // files that may have other hard links: counted once per key
 }
 
 // walker carries what stays the same across every walk of one batch.
@@ -49,6 +50,10 @@ type walker struct {
 	progress *atomic.Int64
 	pace     *throttle
 	rd       *dirReader
+	// Where each walk's record of the directories it read is kept, for the
+	// next walk of the same folder to start from. Nil when there is nowhere
+	// to keep one, and then every walk reads everything.
+	index *indexStore
 }
 
 // frontier is one BFS level: every directory path back to back in a single
@@ -70,6 +75,7 @@ type queued struct {
 	depth      uint16 // below where the walk started
 	own        bool
 	dedupe     bool // Windows: inside the system directory, where hard links live
+	stamp      stamp
 }
 
 func (f *frontier) path(q queued) []byte { return f.paths[q.start:q.end] }
@@ -98,7 +104,26 @@ func (f *frontier) reset() {
 	f.dirs = f.dirs[:0]
 }
 
-// walk sizes one folder with a level-by-level BFS. Only directories within
+// walk sizes one folder. With an index from the last walk of it, only the
+// directories that changed since are read in full, and the result is the tree
+// a full walk would give.
+func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
+	p := w.begin(rootPath, false)
+	t, err := w.bfs(ctx, rootPath, p)
+	if p == nil || err != nil || p.done() {
+		return t, err
+	}
+	// What the pass read does not fit what it took on trust, so nothing
+	// is: the folder is walked again in full.
+	w.progress.Store(0)
+	p = w.begin(rootPath, true)
+	if t, err = w.bfs(ctx, rootPath, p); p != nil && err == nil {
+		p.done()
+	}
+	return t, err
+}
+
+// bfs sizes one folder with a level-by-level BFS. Only directories within
 // maxDepth of the start get a node of their own; anything deeper is still
 // fully traversed and counted, but its bytes roll up into the nearest retained
 // ancestor. (Walking all of / on the host this was written for retains ~2.3k
@@ -108,7 +133,10 @@ func (f *frontier) reset() {
 // paths, and the retained levels are all finished before the deep, bulky part
 // of the tree starts. Directories are opened by full path, so no descriptor is
 // held open while its children wait in the queue.
-func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
+//
+// p, when there is one, reads each directory on the walk's behalf, and may
+// take an unchanged directory's files from its record without reading them.
+func (w *walker) bfs(ctx context.Context, rootPath string, p *pass) (*tree, error) {
 	rootDev, err := rootDevice(rootPath)
 	if err != nil {
 		return nil, err
@@ -138,6 +166,9 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 	level, next := &frontier{}, &frontier{}
 	level.paths = append([]byte(rootPath), 0)
 	level.dirs = []queued{{end: uint32(len(rootPath)), node: 0, own: true, dedupe: rootDedupe}}
+	if p != nil {
+		level.dirs[0].stamp = p.root
+	}
 
 	// One directory can hold more entries than the rest of the walk put
 	// together, so the reader checks in from inside it too.
@@ -149,7 +180,7 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 		q                queued
 		dirPath          []byte
 		node             *dirNode
-		bytesDone        int64
+		bytesDone        int64 // the files directly inside the directory being read
 		atSys, checkPath bool
 	)
 	visit := func(e *dirEntry) {
@@ -161,7 +192,6 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 				seenInodes[e.key] = struct{}{}
 			}
 			bytesDone += e.size
-			node.bytes += e.size
 			return
 		}
 
@@ -172,7 +202,7 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 		}
 		d := q.depth + 1
 		child := next.push(dirPath, e.name, queued{
-			node: q.node, depth: d, dedupe: q.dedupe,
+			node: q.node, depth: d, dedupe: q.dedupe, stamp: e.stamp,
 			own: q.own && int(d) <= w.maxDepth,
 		})
 		if checkPath {
@@ -198,7 +228,12 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 		checkPath = len(w.excluded) > 0 || atSys
 		for _, q = range level.dirs {
 			dirPath, node, bytesDone = level.path(q), t.nodes[q.node], 0
-			seen, err := w.rd.read(dirPath, q.dedupe, visit)
+			var seen int
+			if p == nil {
+				seen, err = w.rd.read(dirPath, q.dedupe, visit)
+			} else {
+				seen, err = p.read(dirPath, q, visit, &bytesDone)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -209,6 +244,7 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 				node.unreadable++
 				continue
 			}
+			node.bytes += bytesDone
 			w.progress.Add(bytesDone)
 
 			if err := w.pace.wait(ctx, seen); err != nil {
