@@ -34,6 +34,11 @@ const ext = ".jsonl.gz"
 // A frame line can hold a few dozen containers; this is far past any of them.
 const maxLine = 4 << 20
 
+// A record dated further ahead than this is refused. A box without a battery-
+// backed clock can boot years off before NTP catches up, and records must come
+// in time order, so one such record would hide every real one after it.
+const maxAhead = 5 * time.Minute
+
 // Point is one record's summary: what the timeline draws.
 type Point struct {
 	T   int64
@@ -71,6 +76,7 @@ type Store struct {
 	f        *os.File
 	gz       *gzip.Writer
 	hour     int64 // the clock hour the open segment covers
+	refused  bool  // a record from the future was refused and logged
 }
 
 // Open reads the summaries of every segment still inside the retention
@@ -96,12 +102,24 @@ func Open(dir string, retention time.Duration, logf func(string, ...any)) (*Stor
 		s.segments = append(s.segments, segment{start: start, path: filepath.Join(dir, name)})
 	}
 	sort.Slice(s.segments, func(i, j int) bool { return s.segments[i].start < s.segments[j].start })
-	s.prune(time.Now())
+	now := time.Now()
+	limit := now.Add(maxAhead).Unix()
+	// A segment written while the clock was ahead is left on disk but not
+	// read, until real time reaches it.
+	for i, seg := range s.segments {
+		if seg.start > limit {
+			logf("history: ignoring %d files dated from %s on, in the future; was the clock wrong when they were written?",
+				len(s.segments)-i, time.Unix(seg.start, 0).Format(time.RFC3339))
+			s.segments = s.segments[:i]
+			break
+		}
+	}
+	s.prune(now)
 
 	for _, seg := range s.segments {
 		_ = scan(seg.path, func(p Point, _ []byte) bool {
 			// Clocks can step backwards; the timeline needs time order.
-			if n := len(s.points); n == 0 || p.T > s.points[n-1].T {
+			if n := len(s.points); p.T <= limit && (n == 0 || p.T > s.points[n-1].T) {
 				s.points = append(s.points, p)
 			}
 			return true
@@ -111,11 +129,19 @@ func Open(dir string, retention time.Duration, logf func(string, ...any)) (*Stor
 }
 
 // Add records one frame. Records must arrive in time order; one that does not
-// (the clock stepped back) is dropped rather than reordering the file.
+// (the clock stepped back) is dropped rather than reordering the file. So is
+// one dated more than maxAhead after the clock: the first is logged.
 func (s *Store) Add(at time.Time, cpu, mem float64, frame []byte) error {
 	t := at.Unix()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ahead := time.Until(at); ahead > maxAhead {
+		if !s.refused {
+			s.refused = true
+			s.logf("history: not recording %s, %v ahead of the clock", at.Format(time.RFC3339), ahead.Round(time.Second))
+		}
+		return nil
+	}
 	if n := len(s.points); n > 0 && t <= s.points[n-1].T {
 		return nil
 	}

@@ -124,3 +124,89 @@ func TestHistoryStartsAFreshFileAfterAWriteError(t *testing.T) {
 		t.Errorf("last record's frame = %s, want n=4", raw)
 	}
 }
+
+type logs struct{ lines []string }
+
+func (l *logs) logf(format string, args ...any) {
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+// One record from a boot whose clock was a year ahead must not hide every
+// real record after it.
+func TestHistoryRefusesRecordsFromTheFuture(t *testing.T) {
+	var log logs
+	s, err := Open(t.TempDir(), 7*24*time.Hour, log.logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	now := time.Now()
+	if err := s.Add(now.Add(400*24*time.Hour), 1, 1, frame(-1)); err != nil {
+		t.Fatal(err)
+	}
+	base := now.Add(-10 * time.Minute)
+	for i := range 10 {
+		if err := s.Add(base.Add(time.Duration(i)*30*time.Second), 1, 1, frame(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Add(now.Add(time.Hour), 1, 1, frame(-2)); err != nil {
+		t.Fatal(err)
+	}
+
+	if first, last := s.Span(); len(s.points) != 10 || first != base.Unix() || last != base.Add(270*time.Second).Unix() {
+		t.Errorf("kept %d records spanning %d..%d, want the 10 real ones", len(s.points), first-base.Unix(), last-base.Unix())
+	}
+	if len(log.lines) != 1 || !strings.Contains(log.lines[0], "ahead of the clock") {
+		t.Errorf("logged %q, want the first refusal once", log.lines)
+	}
+}
+
+func writeSegment(t *testing.T, dir string, lines ...int64) {
+	t.Helper()
+	s := &Store{dir: dir, logf: t.Logf}
+	if err := s.rotate(lines[0], lines[0]-lines[0]%3600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ts := range lines {
+		fmt.Fprintf(s.gz, "%d\t1.0\t1.0\t{\"n\":%d}\n", ts, ts)
+	}
+	s.closeSegment()
+}
+
+// Files written while the clock was ahead are already on disk after a bad
+// boot. Reopening must not let them block what comes next.
+func TestHistoryIgnoresStoredRecordsFromTheFuture(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now().Add(-time.Hour).Unix()
+	future := time.Now().Add(400 * 24 * time.Hour).Unix()
+	writeSegment(t, dir, base, base+30)
+	writeSegment(t, dir, base+60, future)      // the clock jumped mid-file
+	writeSegment(t, dir, future+30, future+60) // and a whole file from then
+
+	var log logs
+	s, err := Open(dir, 7*24*time.Hour, log.logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Add(time.Unix(base+90, 0), 2, 2, frame(9)); err != nil {
+		t.Fatal(err)
+	}
+	var got []int64
+	for _, p := range s.points {
+		got = append(got, p.T-base)
+	}
+	if fmt.Sprint(got) != "[0 30 60 90]" {
+		t.Errorf("records at %v s, want [0 30 60 90]", got)
+	}
+	if _, raw, ok := s.At(base+90, 0); !ok || frameN(t, raw) != 9 {
+		t.Errorf("the new record's frame = %s, want n=9", raw)
+	}
+	if len(log.lines) != 1 || !strings.Contains(log.lines[0], "ignoring 1 files") {
+		t.Errorf("logged %q, want one line about the future file", log.lines)
+	}
+	s.Close()
+	if _, err := os.Stat(filepath.Join(dir, fmt.Sprint(future+30)+ext)); err != nil {
+		t.Errorf("the future file should be left alone: %v", err)
+	}
+}

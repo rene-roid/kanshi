@@ -74,7 +74,10 @@ record is one line: its time, CPU% and RAM% as plain text, then the frame as JSO
 of its bytes, and a link into the past would open the present anyway). The gzip stream is flushed after each
 line, so the current file is readable as it grows and a crash loses at most the record being written. Files are
 never reopened for appending, because a stream torn by a crash would hide anything written after it. A write
-that fails, on a full disk say, ends its file the same way, and the next record starts a new one.
+that fails, on a full disk say, ends its file the same way, and the next record starts a new one. Records have
+to come in time order, so one dated more than five minutes ahead of the clock is refused, and on start any
+already on disk are ignored: a box that boots a year ahead before NTP catches up would otherwise stop history
+for a year.
 
 The three leading numbers are all the timeline draws, so they are read into memory at startup and kept for the
 whole retention window, about 16 bytes a record. A frame is only read back when someone picks a moment, from the
