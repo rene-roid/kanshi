@@ -586,7 +586,15 @@ func (s *Server) Run(ctx context.Context, mode access.Mode) error {
 	_ = srv.Shutdown(shutdown)
 	mgr.Close()
 	s.docker.Close()
-	wg.Wait()
+	// A worker stuck in a system call must not keep history and the cache
+	// from being closed: past this, a container stop ends in a SIGKILL.
+	stopped := make(chan struct{})
+	go func() { wg.Wait(); close(stopped) }()
+	select {
+	case <-stopped:
+	case <-shutdown.Done():
+		s.logf("shutting down without waiting for a stuck worker")
+	}
 	s.historyMu.Lock()
 	s.stopHistory()
 	s.historyMu.Unlock()

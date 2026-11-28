@@ -131,6 +131,11 @@ CPU temperature sensor is located once, not searched for every tick, and the set
 adapters are refreshed once a minute. A full sample takes about **0.14 ms and 10 small allocations**, down from
 3.1 ms and 600.
 
+Volume usage is read once a minute too, on its own goroutine. A network mount that has gone away can hang `statfs`
+for good, and nothing can cancel it, so a tick waits two seconds for a fresh reading and otherwise shows the last
+one. A stuck read never holds up the processor and memory numbers, and on shutdown kanshi waits at most five
+seconds for its workers before it closes history and the cache anyway.
+
 Throughput only counts physical hardware. Summing every line of `/proc/net/dev` counts a container's traffic up
 to three times (its veth, the Docker bridge, the real NIC) plus loopback; summing every block device counts LVM
 and dm-crypt I/O again on the disk underneath. Only adapters and disks that sysfs ties to a real device are summed.
