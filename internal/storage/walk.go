@@ -31,8 +31,9 @@ type tree struct {
 	nodes []*dirNode
 }
 
-// dirEntry is one directory entry as the platform's reader reports it. name
-// points into the reader's buffer and is only valid until its next read.
+// dirEntry is one directory entry as the platform's reader reports it. It and
+// its name belong to the reader, and are only valid while the reader is
+// showing them to its caller.
 type dirEntry struct {
 	name []byte
 	dir  bool
@@ -142,12 +143,62 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 	// together, so the reader checks in from inside it too.
 	w.rd.tick = func(entries int) error { return w.pace.wait(ctx, entries) }
 
+	// The directory being read, and the one function every entry of every
+	// directory goes through.
+	var (
+		q                queued
+		dirPath          []byte
+		node             *dirNode
+		bytesDone        int64
+		atSys, checkPath bool
+	)
+	visit := func(e *dirEntry) {
+		if !e.dir {
+			if e.key != 0 {
+				if _, dup := seenInodes[e.key]; dup {
+					return
+				}
+				seenInodes[e.key] = struct{}{}
+			}
+			bytesDone += e.size
+			node.bytes += e.size
+			return
+		}
+
+		// Don't cross into other filesystems — each root is sized
+		// separately, so we'd otherwise double-count.
+		if e.dev != rootDev {
+			return
+		}
+		d := q.depth + 1
+		child := next.push(dirPath, e.name, queued{
+			node: q.node, depth: d, dedupe: q.dedupe,
+			own: q.own && int(d) <= w.maxDepth,
+		})
+		if checkPath {
+			key := normKey(next.path(child))
+			if w.excluded[key] {
+				next.pop(child)
+				return
+			}
+			if atSys && key == sysKey {
+				child.dedupe = true
+			}
+		}
+		if child.own {
+			child.node = int32(len(t.nodes))
+			t.nodes = append(t.nodes, &dirNode{name: string(e.name)})
+			node.children = append(node.children, child.node)
+		}
+		next.dirs[len(next.dirs)-1] = child
+	}
+
 	for depth := 0; len(level.dirs) > 0; depth++ {
-		atSys := depth+1 == sysLevel
-		checkPath := len(w.excluded) > 0 || atSys
-		for _, q := range level.dirs {
-			dirPath := level.path(q)
-			entries, seen, err := w.rd.read(dirPath, q.dedupe)
+		atSys = depth+1 == sysLevel
+		checkPath = len(w.excluded) > 0 || atSys
+		for _, q = range level.dirs {
+			dirPath, node, bytesDone = level.path(q), t.nodes[q.node], 0
+			seen, err := w.rd.read(dirPath, q.dedupe, visit)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -155,52 +206,8 @@ func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
 				// A directory we cannot read would otherwise silently vanish
 				// from the totals — count it so the UI can say the tree is
 				// incomplete rather than quietly under-reporting.
-				t.nodes[q.node].unreadable++
+				node.unreadable++
 				continue
-			}
-			node := t.nodes[q.node]
-			var bytesDone int64
-
-			for i := range entries {
-				e := &entries[i]
-				if !e.dir {
-					if e.key != 0 {
-						if _, dup := seenInodes[e.key]; dup {
-							continue
-						}
-						seenInodes[e.key] = struct{}{}
-					}
-					bytesDone += e.size
-					node.bytes += e.size
-					continue
-				}
-
-				// Don't cross into other filesystems — each root is sized
-				// separately, so we'd otherwise double-count.
-				if e.dev != rootDev {
-					continue
-				}
-				d := q.depth + 1
-				child := next.push(dirPath, e.name, queued{
-					node: q.node, depth: d, dedupe: q.dedupe,
-					own: q.own && int(d) <= w.maxDepth,
-				})
-				if checkPath {
-					key := normKey(next.path(child))
-					if w.excluded[key] {
-						next.pop(child)
-						continue
-					}
-					if atSys && key == sysKey {
-						child.dedupe = true
-					}
-				}
-				if child.own {
-					child.node = int32(len(t.nodes))
-					t.nodes = append(t.nodes, &dirNode{name: string(e.name)})
-					node.children = append(node.children, child.node)
-				}
-				next.dirs[len(next.dirs)-1] = child
 			}
 			w.progress.Add(bytesDone)
 

@@ -221,8 +221,7 @@ type opened struct {
 	partial  bool
 	locked   bool // the root itself could not be read
 	dev      uint64
-	entries  []dirEntry // valid until rd reads again
-	subdirs  []string   // the entries a walk would enter
+	subdirs  []string // the entries a walk would enter
 	excluded map[string]bool
 }
 
@@ -231,7 +230,11 @@ type opened struct {
 // only name what a walk would reach: no "..", no links, nothing excluded and
 // no other filesystem. A path that has since disappeared resolves to its
 // deepest surviving ancestor instead.
-func (s *Scanner) open(rd *dirReader, rootIdx int, rel string) (*opened, bool) {
+//
+// The directory it ends at is read once, and nothing in it is kept but the
+// names of its subfolders. Its files are shown to file as they go by, which
+// may be nil.
+func (s *Scanner) open(rd *dirReader, rootIdx int, rel string, file func(*dirEntry)) (*opened, bool) {
 	list := s.rootDirs()
 	if rootIdx < 0 || rootIdx >= len(list) {
 		return nil, false
@@ -242,59 +245,92 @@ func (s *Scanner) open(rd *dirReader, rootIdx int, rel string) (*opened, bool) {
 		return nil, false
 	}
 	o.dev = dev
-	if o.entries, _, err = rd.read(cstring(o.dir), dedupeIn(o.dir)); err != nil {
-		o.locked = true
-		return o, true
-	}
+
+	var above []string // o.dir's ancestors, from the root down
 	for _, seg := range strings.Split(rel, "/") {
 		if seg == "" {
 			continue
 		}
-		name, ok := o.find(seg)
+		name, ok := o.find(rd, seg)
 		if !ok {
 			o.partial = true
 			break
 		}
-		next := joinPath(o.dir, name)
-		entries, _, err := rd.read(cstring(next), dedupeIn(next))
-		if err != nil {
-			o.partial = true
-			break
-		}
-		o.dir, o.entries = next, entries
+		above = append(above, o.dir)
+		o.dir = joinPath(o.dir, name)
 		o.resolved = append(o.resolved, name)
 	}
-	for _, e := range o.entries {
-		if o.walkable(e) {
-			o.subdirs = append(o.subdirs, string(e.name))
+	for {
+		_, err := rd.read(cstring(o.dir), dedupeIn(o.dir), func(e *dirEntry) {
+			if !e.dir {
+				if file != nil {
+					file(e)
+				}
+			} else if o.walkable(o.dir, e) {
+				o.subdirs = append(o.subdirs, string(e.name))
+			}
+		})
+		if err == nil {
+			return o, true
 		}
+		// A folder can be listed in its parent and still refuse to open.
+		if len(above) == 0 {
+			o.locked, o.partial = true, false
+			return o, true
+		}
+		o.dir, above = above[len(above)-1], above[:len(above)-1]
+		o.resolved = o.resolved[:len(o.resolved)-1]
+		o.partial = true
 	}
-	return o, true
 }
 
-// walkable reports whether a walk of o.dir would enter e.
-func (o *opened) walkable(e dirEntry) bool {
+// walkable reports whether a walk of dir would enter e.
+func (o *opened) walkable(dir string, e *dirEntry) bool {
 	if !e.dir || e.dev != o.dev {
 		return false
 	}
-	return len(o.excluded) == 0 || !o.excluded[roots.Key(joinPath(o.dir, string(e.name)))]
+	return len(o.excluded) == 0 || !o.excluded[roots.Key(joinPath(dir, string(e.name)))]
 }
 
-func (o *opened) find(seg string) (string, bool) {
-	for _, e := range o.entries {
-		if sameName(string(e.name), seg) && o.walkable(e) {
-			return string(e.name), true
+// find looks in o.dir for a folder called seg that a walk would enter, and
+// returns its name as the disk spells it.
+func (o *opened) find(rd *dirReader, seg string) (string, bool) {
+	name, found := "", false
+	_, err := rd.read(cstring(o.dir), false, func(e *dirEntry) {
+		if !found && sameName(string(e.name), seg) && o.walkable(o.dir, e) {
+			name, found = string(e.name), true
 		}
-	}
-	return "", false
+	})
+	return name, found && err == nil
 }
 
 // List reads one directory and sizes its subfolders from the cache, queueing
 // a walk for each one the cache is missing or has let go stale. It reports
 // false only when there is no such root.
+//
+// Files are counted as they are read and only the largest are kept, so a
+// folder of a million files is listed in the memory of an empty one.
 func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
-	rd := newDirReader()
-	o, ok := s.open(rd, rootIdx, rel)
+	var (
+		top       fileHeap
+		links     map[uint64]struct{}
+		fileCount int
+		fileBytes int64
+	)
+	o, ok := s.open(newDirReader(), rootIdx, rel, func(e *dirEntry) {
+		if e.key != 0 {
+			if links == nil {
+				links = map[uint64]struct{}{}
+			}
+			if _, dup := links[e.key]; dup {
+				return
+			}
+			links[e.key] = struct{}{}
+		}
+		fileCount++
+		fileBytes += e.size
+		top.offer(e.size, e.name)
+	})
 	if !ok {
 		return Listing{}, false
 	}
@@ -304,25 +340,7 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 		return out, true
 	}
 
-	var top fileHeap
-	var links map[uint64]struct{}
-	for _, e := range o.entries {
-		if e.dir {
-			continue
-		}
-		if e.key != 0 {
-			if links == nil {
-				links = map[uint64]struct{}{}
-			}
-			if _, dup := links[e.key]; dup {
-				continue
-			}
-			links[e.key] = struct{}{}
-		}
-		out.FileCount++
-		out.FileBytes += e.size
-		top.offer(e.size, e.name)
-	}
+	out.FileCount, out.FileBytes = fileCount, fileBytes
 	sort.Slice(top, func(a, b int) bool { return top[a].size > top[b].size })
 	for _, f := range top {
 		out.Files = append(out.Files, Entry{Name: f.name, Size: f.size})
@@ -378,7 +396,7 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 // Rescan re-walks every subfolder of one directory that was not sized in the
 // last StorageMinRescan, ahead of anything already queued.
 func (s *Scanner) Rescan(rootIdx int, rel string) (Status, bool) {
-	o, ok := s.open(newDirReader(), rootIdx, rel)
+	o, ok := s.open(newDirReader(), rootIdx, rel, nil)
 	if !ok {
 		return Status{}, false
 	}

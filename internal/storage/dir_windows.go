@@ -85,12 +85,13 @@ const (
 // dirReader lists directories with GetFileInformationByHandleEx, which hands
 // back names, attributes and allocation sizes for a whole batch of entries in
 // one call — the same no-stat-per-file property the Linux reader gets from
-// fstatat, and the size on disk rather than the logical length.
+// fstatat, and the size on disk rather than the logical length. Nothing is
+// kept: each entry is handed to the caller and forgotten.
 type dirReader struct {
-	buf     []byte // 8-byte aligned, as the records inside it require
-	path16  []uint16
-	names   []byte
-	entries []dirEntry
+	buf    []byte // 8-byte aligned, as the records inside it require
+	path16 []uint16
+	name   []byte
+	entry  dirEntry
 
 	// tick, when set, is told about every throttleEvery entries as they are
 	// read, so a walk can pace itself inside one huge directory. An error
@@ -103,22 +104,25 @@ func newDirReader() *dirReader {
 	return &dirReader{buf: unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), len(words)*8)}
 }
 
-func (r *dirReader) read(path []byte, dedupe bool) ([]dirEntry, int, error) {
+// read lists one directory, calling visit for each folder and file in it.
+// The entry and its name are only valid during that call. A directory that
+// cannot be read fails before anything is visited. The count is of the
+// entries read that tick has not been told about.
+func (r *dirReader) read(path []byte, dedupe bool, visit func(*dirEntry)) (int, error) {
 	h, err := syscall.CreateFile(r.longPath(path), fileListDirectory, fileShareAll, nil,
 		syscall.OPEN_EXISTING, fileFlagBackupSemantics, 0)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	defer syscall.CloseHandle(h)
 
-	r.entries, r.names = r.entries[:0], r.names[:0]
 	seen := 0
 	for first := true; ; first = false {
 		ok, _, e := procGetFileInformationByHandleEx.Call(uintptr(h), fileIDBothDirectoryInfo,
 			uintptr(unsafe.Pointer(&r.buf[0])), uintptr(len(r.buf)))
 		if ok == 0 {
 			if first && e != syscall.Errno(errorNoMoreFiles) {
-				return nil, 0, e // opened, but listing it was refused
+				return 0, e // opened, but listing it was refused
 			}
 			break
 		}
@@ -127,10 +131,10 @@ func (r *dirReader) read(path []byte, dedupe bool) ([]dirEntry, int, error) {
 			next := u32(rec, offNext)
 			nameLen := int(u32(rec, offNameLength)) / 2
 			name := unsafe.Slice((*uint16)(unsafe.Pointer(&rec[offName])), nameLen)
-			r.add(name, rec, dedupe, &seen)
+			r.visit(name, rec, dedupe, &seen, visit)
 			if seen == throttleEvery && r.tick != nil {
 				if err := r.tick(seen); err != nil {
-					return nil, 0, err
+					return 0, err
 				}
 				seen = 0
 			}
@@ -140,10 +144,10 @@ func (r *dirReader) read(path []byte, dedupe bool) ([]dirEntry, int, error) {
 			off += int(next)
 		}
 	}
-	return r.entries, seen, nil
+	return seen, nil
 }
 
-func (r *dirReader) add(name []uint16, rec []byte, dedupe bool, seen *int) {
+func (r *dirReader) visit(name []uint16, rec []byte, dedupe bool, seen *int, visit func(*dirEntry)) {
 	if len(name) == 1 && name[0] == '.' || len(name) == 2 && name[0] == '.' && name[1] == '.' {
 		return
 	}
@@ -152,19 +156,17 @@ func (r *dirReader) add(name []uint16, rec []byte, dedupe bool, seen *int) {
 	if attrs&attrReparsePoint != 0 && u32(rec, offEaSize)&reparseNameSurrogate != 0 {
 		return
 	}
-	var e dirEntry
+	r.name = appendUTF8(r.name[:0], name)
+	r.entry = dirEntry{name: r.name}
 	if attrs&attrDirectory != 0 {
-		e.dir = true
+		r.entry.dir = true
 	} else {
-		e.size = *(*int64)(unsafe.Pointer(&rec[offAllocation]))
+		r.entry.size = *(*int64)(unsafe.Pointer(&rec[offAllocation]))
 		if dedupe {
-			e.key = *(*uint64)(unsafe.Pointer(&rec[offFileID]))
+			r.entry.key = *(*uint64)(unsafe.Pointer(&rec[offFileID]))
 		}
 	}
-	start := len(r.names)
-	r.names = appendUTF8(r.names, name)
-	e.name = r.names[start:len(r.names):len(r.names)]
-	r.entries = append(r.entries, e)
+	visit(&r.entry)
 }
 
 // longPath converts to UTF-16 with the \\?\ prefix, which lifts the 260

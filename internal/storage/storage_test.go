@@ -501,6 +501,48 @@ func TestParentKey(t *testing.T) {
 	}
 }
 
+// A listing counts every file but names only the largest, so what it costs in
+// memory must not grow with the folder.
+func TestListingAHugeFolderKeepsOnlyWhatItShows(t *testing.T) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	const empty, sized = 6000, 40
+	write(t, filepath.Join(root, "many", "sub", "x.bin"), 4096)
+	for i := 0; i < empty; i++ {
+		if err := os.WriteFile(filepath.Join(root, "many", fmt.Sprintf("e%05d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var total int64
+	for i := 1; i <= sized; i++ {
+		write(t, filepath.Join(root, "many", fmt.Sprintf("s%02d", i)), i*4096)
+		total += int64(i * 4096)
+	}
+	s := scanner(t, root, root)
+	s.List(0, "many") // the roots are resolved and the page cache warm
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	l, _ := s.List(0, "many")
+	runtime.ReadMemStats(&after)
+
+	if l.FileCount != empty+sized || l.FileBytes != total || len(l.Dirs) != 1 || l.Dirs[0].Name != "sub" {
+		t.Errorf("listing = %d files, %d bytes, dirs %+v; want %d files, %d bytes and sub", l.FileCount, l.FileBytes, l.Dirs, empty+sized, total)
+	}
+	if len(l.Files) != topFiles || l.Files[0] != (Entry{Name: "s40", Size: 40 * 4096}) || l.Files[topFiles-1] != (Entry{Name: "s09", Size: 9 * 4096}) {
+		t.Errorf("files = %+v, want the %d largest, s40 down to s09", l.Files, topFiles)
+	}
+	// The reader's buffer is 32 or 64 KB of this; an entry kept per file
+	// would be several times the limit.
+	if got := after.TotalAlloc - before.TotalAlloc; got > 160<<10 {
+		t.Errorf("listing %d files allocated %d KB, want it not to grow with the folder", l.FileCount, got>>10)
+	} else {
+		t.Logf("listing %d files allocated %d KB", l.FileCount, got>>10)
+	}
+}
+
 // fakeThrottle is a throttle on a clock that only moves when the test, or a
 // pause, moves it.
 func fakeThrottle(percent float64) (th *throttle, work func(cpu, wall time.Duration), pauses *[]time.Duration) {
@@ -583,10 +625,11 @@ func TestAHugeDirectoryIsPacedFromInside(t *testing.T) {
 		ticks = append(ticks, n)
 		return nil
 	}
-	entries, seen, err := rd.read(cstring(dir), false)
-	if err != nil || len(entries) != files || seen != rest || !slices.Equal(ticks, []int{throttleEvery, throttleEvery}) {
+	entries := 0
+	seen, err := rd.read(cstring(dir), false, func(*dirEntry) { entries++ })
+	if err != nil || entries != files || seen != rest || !slices.Equal(ticks, []int{throttleEvery, throttleEvery}) {
 		t.Errorf("read %d entries, %d left over, ticks %v, err %v; want %d, %d and two ticks of %d",
-			len(entries), seen, ticks, err, files, rest, throttleEvery)
+			entries, seen, ticks, err, files, rest, throttleEvery)
 	}
 
 	// A walk of it sleeps twice on the way through: 5 ms of CPU at 10% is
