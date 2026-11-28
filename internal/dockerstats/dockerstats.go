@@ -46,6 +46,8 @@ type Client struct {
 	mu      sync.Mutex
 	prevCPU map[string]cpuCounters
 	prevNet map[string]netCounters
+	life    map[string]lifecycle // by full container ID; see inspect.go
+	now     func() time.Time
 	// absentUntil and absent hold the "no daemon" answer between retries.
 	absentUntil time.Time
 	absent      Result
@@ -80,6 +82,8 @@ func New(cfg config.Config) *Client {
 		},
 		prevCPU: make(map[string]cpuCounters),
 		prevNet: make(map[string]netCounters),
+		life:    make(map[string]lifecycle),
+		now:     time.Now,
 	}
 }
 
@@ -171,15 +175,15 @@ type Result struct {
 }
 
 type Container struct {
-	ID         string  `json:"id"`
-	Name       string  `json:"name"`
-	FullName   string  `json:"full_name"`
-	Project    string  `json:"project"`
-	Image      string  `json:"image"`
-	State      string  `json:"state"`
-	Status     string  `json:"status"`
-	Health     *string `json:"health"`
-	Created    int64   `json:"created"`
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	FullName string  `json:"full_name"`
+	Project  string  `json:"project"`
+	Image    string  `json:"image"`
+	State    string  `json:"state"`
+	Status   string  `json:"status"`
+	Health   *string `json:"health"`
+	Created  int64   `json:"created"`
 	// NoStats marks a running container whose stats call failed or timed
 	// out: it is listed, but its figures are unknown rather than zero.
 	NoStats    bool    `json:"no_stats,omitempty"`
@@ -191,6 +195,14 @@ type Container struct {
 	Net        *Net    `json:"net"`
 	Blkio      *Blkio  `json:"blkio"`
 	Ports      []Port  `json:"ports"`
+
+	// From the inspect cache, so they can trail the listing by up to a minute.
+	// ExitCode is set only for an exited container and Failing only for an
+	// unhealthy one.
+	Restarts  int  `json:"restarts,omitempty"`
+	OOMKilled bool `json:"oom_killed,omitempty"`
+	ExitCode  *int `json:"exit_code,omitempty"`
+	Failing   int  `json:"failing,omitempty"`
 }
 
 // Port is one published or exposed mapping. Public is 0 when the port is only
@@ -491,8 +503,11 @@ func (c *Client) Sample(ctx context.Context) Result {
 			running = append(running, meta)
 		}
 	}
+	now := c.now()
+	inspects := c.planInspects(listing, len(running), now)
 
 	containers := make([]Container, len(running), len(listing))
+	rows := containers[:len(running):len(running)] // what the stats goroutines fill, apart from the variable appended to below
 	sem := make(chan struct{}, max(1, c.cfg.DockerConcurrency))
 	var wg sync.WaitGroup
 	for i, meta := range running {
@@ -501,21 +516,40 @@ func (c *Client) Sample(ctx context.Context) Result {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			containers[i] = c.one(ctx, meta)
+			rows[i] = c.one(ctx, meta)
+			if inspects[meta.ID] {
+				c.inspect(ctx, meta, now)
+			}
 		}(i, meta)
 	}
-	wg.Wait()
 
 	// Keep stopped containers visible but without stats, so a crashed service
 	// is obvious at a glance rather than silently missing from the list.
+	metas := running[:len(running):len(running)]
 	for _, meta := range listing {
 		if meta.State == "running" {
 			continue
 		}
 		containers = append(containers, listed(meta))
+		metas = append(metas, meta)
+		if inspects[meta.ID] {
+			wg.Add(1)
+			go func(meta containerMeta) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				c.inspect(ctx, meta, now)
+			}(meta)
+		}
 	}
+	wg.Wait()
 
-	c.forgetStopped(running)
+	c.mu.Lock()
+	for i := range containers {
+		c.addLifecycle(&containers[i], metas[i])
+	}
+	c.mu.Unlock()
+	c.forgetStopped(running, listing)
 
 	sort.SliceStable(containers, func(i, j int) bool {
 		a, b := containers[i], containers[j]
@@ -532,11 +566,17 @@ func (c *Client) Sample(ctx context.Context) Result {
 }
 
 // forgetStopped drops baselines for containers that are gone, so the maps do
-// not grow without bound on a host that churns through short-lived jobs.
-func (c *Client) forgetStopped(running []containerMeta) {
+// not grow without bound on a host that churns through short-lived jobs. A
+// stopped container keeps its inspect entry, which is where its exit code
+// comes from, until it is removed.
+func (c *Client) forgetStopped(running, listing []containerMeta) {
 	live := make(map[string]bool, len(running))
 	for _, meta := range running {
 		live[meta.ID] = true
+	}
+	listed := make(map[string]bool, len(listing))
+	for _, meta := range listing {
+		listed[meta.ID] = true
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -548,6 +588,11 @@ func (c *Client) forgetStopped(running []containerMeta) {
 	for id := range c.prevNet {
 		if !live[id] {
 			delete(c.prevNet, id)
+		}
+	}
+	for id := range c.life {
+		if !listed[id] {
+			delete(c.life, id)
 		}
 	}
 }
