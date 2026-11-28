@@ -441,12 +441,12 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	}
 	x, xa, y := filepath.Join("/x"), filepath.Join("/x", "a"), filepath.Join("/y")
 
-	s.enqueue([]job{j(xa), j(y)}, false)
-	s.enqueue([]job{j(x)}, false)
+	s.enqueue([]job{j(xa), j(y)}, stale)
+	s.enqueue([]job{j(x)}, stale)
 	if got := keys(); len(got) != 2 || got[0] != y || got[1] != x {
 		t.Errorf("queue = %v, want x to replace x/a", got)
 	}
-	s.enqueue([]job{j(xa)}, true)
+	s.enqueue([]job{j(xa)}, urgent)
 	if got := keys(); len(got) != 2 || got[0] != x {
 		t.Errorf("queue = %v, want x moved to the front for x/a", got)
 	}
@@ -454,8 +454,8 @@ func TestQueueLeavesNestedFoldersToTheOuterWalk(t *testing.T) {
 	// Once x has been moved up front for x/a, a sibling in the same batch is
 	// covered by it too, rather than queued for a second walk.
 	xb := filepath.Join("/x", "b")
-	s.enqueue([]job{j(y)}, true)
-	s.enqueue([]job{j(xa), j(xb)}, true)
+	s.enqueue([]job{j(y)}, urgent)
+	s.enqueue([]job{j(xa), j(xb)}, urgent)
 	if got := keys(); len(got) != 2 || got[0] != x || got[1] != y {
 		t.Errorf("queue = %v, want x then y and nothing inside x", got)
 	}
@@ -477,36 +477,36 @@ func TestAFullWalkIsNotLeftToOneFromTheIndex(t *testing.T) {
 	queue := func() []got {
 		var out []got
 		for _, q := range s.queue {
-			out = append(out, got{filepath.ToSlash(q.path[1:]), q.urgent, q.full})
+			out = append(out, got{filepath.ToSlash(q.path[1:]), q.kind == urgent, q.full})
 		}
 		return out
 	}
 
-	s.enqueue([]job{j("x", false), j("y", false)}, false)
-	s.enqueue([]job{j("y/a", true)}, false)
+	s.enqueue([]job{j("x", false), j("y", false)}, stale)
+	s.enqueue([]job{j("y/a", true)}, stale)
 	if q, want := queue(), []got{{"x", false, false}, {"y", false, true}}; !slices.Equal(q, want) {
 		t.Errorf("queue = %v, want %v: y takes on the full walk and keeps its place", q, want)
 	}
-	s.enqueue([]job{j("x/a", true)}, true)
+	s.enqueue([]job{j("x/a", true)}, urgent)
 	if q, want := queue(), []got{{"x", true, true}, {"y", false, true}}; !slices.Equal(q, want) {
 		t.Errorf("queue = %v, want %v", q, want)
 	}
 
 	// A new folder that replaces a full one inside it is full too.
-	s.enqueue([]job{j("z/a", true)}, false)
-	s.enqueue([]job{j("z", false)}, false)
+	s.enqueue([]job{j("z/a", true)}, stale)
+	s.enqueue([]job{j("z", false)}, stale)
 	if q := queue(); q[2] != (got{"z", false, true}) {
 		t.Errorf("queue = %v, want z full in place of z/a", q)
 	}
 
 	s = scanner(t, t.TempDir())
-	s.enqueue([]job{j("run", false)}, false)
+	s.enqueue([]job{j("run", false)}, stale)
 	s.next()
-	s.enqueue([]job{j("run/a", false)}, true)
-	if q := queue(); len(q) != 0 || !s.current.urgent {
+	s.enqueue([]job{j("run/a", false)}, urgent)
+	if q := queue(); len(q) != 0 || s.current.kind != urgent {
 		t.Errorf("queue = %v, want run/a left to the walk of run", q)
 	}
-	s.enqueue([]job{j("run/a", true), j("run", true)}, true)
+	s.enqueue([]job{j("run/a", true), j("run", true)}, urgent)
 	if q, want := queue(), []got{{"run", true, true}}; !slices.Equal(q, want) {
 		t.Errorf("queue = %v, want %v after the walk of run from its index", q, want)
 	}
@@ -526,15 +526,15 @@ func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
 		return out
 	}
 
-	s.enqueue([]job{j("old/a"), j("old/b"), j("both"), j("new/b")}, false)
+	s.enqueue([]job{j("old/a"), j("old/b"), j("both"), j("new/b")}, stale)
 	// A missing folder inside one queued as stale: that walk is now waited for.
-	s.enqueue([]job{j("new/a"), j("both/inner")}, true)
+	s.enqueue([]job{j("new/a"), j("both/inner")}, urgent)
 	// A stale folder that replaces a missing one inside it is waited for too.
-	s.enqueue([]job{j("new")}, false)
+	s.enqueue([]job{j("new")}, stale)
 	if got, want := queue(), []string{"both", "old/a", "old/b", "new"}; !slices.Equal(got, want) {
 		t.Fatalf("queue = %v, want %v", got, want)
 	}
-	s.DropStale()
+	s.Watching(false)
 	if got, want := queue(), []string{"both", "new"}; !slices.Equal(got, want) {
 		t.Errorf("queue after DropStale = %v, want %v", got, want)
 	}
@@ -542,7 +542,7 @@ func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
 		t.Errorf("status = %+v with %d keys, want 2 queued", st, len(s.queued))
 	}
 	// What was dropped can be queued again.
-	s.enqueue([]job{j("old/a")}, false)
+	s.enqueue([]job{j("old/a")}, stale)
 	if got, want := queue(), []string{"both", "new", "old/a"}; !slices.Equal(got, want) {
 		t.Errorf("queue = %v, want %v", got, want)
 	}
@@ -550,21 +550,21 @@ func TestDropStaleKeepsWhatSomeoneIsWaitingFor(t *testing.T) {
 	// A running refresh is stopped, and no longer stands in for the folders
 	// inside it...
 	s = scanner(t, t.TempDir())
-	s.enqueue([]job{j("run")}, false)
-	if cur, _ := s.next(); cur.path != j("run").path || cur.urgent {
+	s.enqueue([]job{j("run")}, stale)
+	if cur, _ := s.next(); cur.path != j("run").path || cur.kind != stale {
 		t.Fatalf("walking %+v, want run as a refresh", cur)
 	}
-	s.DropStale()
-	s.enqueue([]job{j("run/inner")}, true)
+	s.Watching(false)
+	s.enqueue([]job{j("run/inner")}, urgent)
 	if got, want := queue(), []string{"run/inner"}; !s.stopped || !slices.Equal(got, want) {
 		t.Errorf("stopped = %v, queue = %v; want run stopped and %v queued", s.stopped, got, want)
 	}
 	// ...unless a listing started waiting on it first.
 	s = scanner(t, t.TempDir())
-	s.enqueue([]job{j("run")}, false)
+	s.enqueue([]job{j("run")}, stale)
 	s.next()
-	s.enqueue([]job{j("run/inner")}, true)
-	s.DropStale()
+	s.enqueue([]job{j("run/inner")}, urgent)
+	s.Watching(false)
 	if st := s.Status(); s.stopped || st.Queued != 0 || !st.Scanning {
 		t.Errorf("stopped = %v, status = %+v; want run to carry on alone", s.stopped, st)
 	}
@@ -605,7 +605,7 @@ func TestDropStaleStopsARunningRefresh(t *testing.T) {
 		used := th.used
 		th.used = func() time.Duration {
 			leaves++
-			s.DropStale()
+			s.Watching(false)
 			return used()
 		}
 		w.pace = th
@@ -649,10 +649,10 @@ func TestQueueingAWideFolderIsNotQuadratic(t *testing.T) {
 		jobs[i] = job{path: p, key: roots.Key(p)}
 	}
 	started := time.Now()
-	s.enqueue(jobs, false)
-	s.enqueue(jobs, false)
+	s.enqueue(jobs, stale)
+	s.enqueue(jobs, stale)
 	// The same folders, now urgent: all of them move up front, in order.
-	s.enqueue(jobs[n/2:], true)
+	s.enqueue(jobs[n/2:], urgent)
 	if took := time.Since(started); took > 2*time.Second {
 		t.Errorf("queueing %d folders three times took %v", n, took)
 	}
@@ -665,7 +665,7 @@ func TestQueueingAWideFolderIsNotQuadratic(t *testing.T) {
 
 	// One walk of the folder they are all in replaces every one of them.
 	wide := filepath.Join("/wide")
-	s.enqueue([]job{{path: wide, key: roots.Key(wide)}}, true)
+	s.enqueue([]job{{path: wide, key: roots.Key(wide)}}, urgent)
 	if st := s.Status(); st.Queued != 1 || len(s.queued) != 1 {
 		t.Errorf("status = %+v with %d keys, want only the parent queued", st, len(s.queued))
 	}
@@ -1016,5 +1016,188 @@ func TestACacheFromBeforeEarlierSizesLoads(t *testing.T) {
 	got, ok := c.dirs["/x"]["y"]
 	if !ok || got.size != 4096 || got.unreadable != 1 || got.at.Unix() != at || !got.prevAt.IsZero() {
 		t.Errorf("loaded %+v, %v; want 4096 bytes, one unreadable, nothing before", got, ok)
+	}
+}
+
+func TestBackgroundWalksComeLastAndStepAside(t *testing.T) {
+	s := scanner(t, t.TempDir())
+	j := func(p string) job {
+		p = filepath.Join(string(filepath.Separator), filepath.FromSlash(p))
+		return job{path: p, key: roots.Key(p)}
+	}
+	type got struct {
+		path string
+		kind jobKind
+	}
+	queue := func() []got {
+		var out []got
+		for _, q := range s.queue {
+			out = append(out, got{filepath.ToSlash(q.path[1:]), q.kind})
+		}
+		return out
+	}
+
+	s.enqueue([]job{j("p"), j("q"), j("m")}, background)
+	s.enqueue([]job{j("r")}, stale)
+	s.enqueue([]job{j("u")}, urgent)
+	if q, want := queue(), []got{{"u", urgent}, {"r", stale}, {"p", background}, {"q", background}, {"m", background}}; !slices.Equal(q, want) {
+		t.Fatalf("queue = %v, want %v", q, want)
+	}
+	// A stale folder inside a background one makes it a stale walk, ahead
+	// of the background ones and given up with the rest when the room
+	// empties. Background walks are not.
+	s.enqueue([]job{j("m/x")}, stale)
+	if q, want := queue(), []got{{"u", urgent}, {"r", stale}, {"m", stale}, {"p", background}, {"q", background}}; !slices.Equal(q, want) {
+		t.Fatalf("queue = %v, want %v", q, want)
+	}
+	s.Watching(false)
+	if q, want := queue(), []got{{"u", urgent}, {"p", background}, {"q", background}}; !slices.Equal(q, want) {
+		t.Errorf("queue after the last viewer left = %v, want %v", q, want)
+	}
+
+	// A background walk under way stops for anything else, and goes back
+	// in the queue behind it...
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run"), j("other")}, background)
+	s.next()
+	s.enqueue([]job{j("next")}, background)
+	if s.stopped {
+		t.Fatal("another background walk stopped the one under way")
+	}
+	s.enqueue([]job{j("x")}, stale)
+	if q, want := queue(), []got{{"x", stale}, {"other", background}, {"next", background}, {"run", background}}; !s.stopped || !slices.Equal(q, want) {
+		t.Errorf("stopped = %v, queue = %v; want run stopped and %v", s.stopped, q, want)
+	}
+	// ...or ahead of it, for a folder inside it that someone is waiting for.
+	s = scanner(t, t.TempDir())
+	s.enqueue([]job{j("run"), j("other")}, background)
+	s.next()
+	s.enqueue([]job{j("run/inner")}, urgent)
+	if q, want := queue(), []got{{"run", urgent}, {"other", background}}; !s.stopped || !slices.Equal(q, want) {
+		t.Errorf("stopped = %v, queue = %v; want run stopped and %v", s.stopped, q, want)
+	}
+}
+
+// refreshTree builds root/p/p1/f.bin and root/q/q1/f.bin, and lists p and
+// then q, so each has one subfolder sized and q was opened last.
+func refreshTree(t *testing.T) (string, *Scanner) {
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	write(t, filepath.Join(root, "p", "p1", "f.bin"), sizeA)
+	write(t, filepath.Join(root, "q", "q1", "f.bin"), sizeNested)
+	cfg := testConfig(root, filepath.Join(t.TempDir(), "storage.cache"))
+	cfg.StorageRefresh = true
+	s := New(cfg, roots.NewResolver([]string{root}, ""), t.Logf)
+	t.Cleanup(func() { s.Close() })
+	list(t, s, 0, "p")
+	time.Sleep(10 * time.Millisecond) // q is opened after p, by the clock
+	list(t, s, 0, "q")
+	return root, s
+}
+
+func TestOpenedFoldersAreKeptFreshInTheBackground(t *testing.T) {
+	root, s := refreshTree(t)
+	queue := func() []string {
+		var out []string
+		for _, q := range s.queue {
+			if q.kind != background {
+				t.Errorf("%s is queued as %d, want a background walk", q.label, q.kind)
+			}
+			out = append(out, filepath.ToSlash(strings.TrimPrefix(q.path, root)))
+		}
+		return out
+	}
+
+	// Sized just now, nothing is due.
+	s.refresh(time.Now())
+	if st := s.Status(); st.Queued != 0 {
+		t.Fatalf("status = %+v, want nothing queued for sizes a moment old", st)
+	}
+	// Three quarters of the interval on, both are, q's first.
+	backdate(s, 46*time.Minute)
+	s.refresh(time.Now())
+	if got, want := queue(), []string{"/q/q1", "/p/p1"}; !slices.Equal(got, want) {
+		t.Fatalf("queue = %v, want %v", got, want)
+	}
+	write(t, filepath.Join(root, "q", "q1", "more.bin"), sizeA)
+	s.drain(context.Background())
+
+	// So the next visit finds them fresh, and walks nothing.
+	l, _ := s.List(0, "q")
+	if st := s.Status(); st.Queued != 0 || st.Scanning || dirSizes(l)["q1"] != sizeNested+sizeA {
+		t.Errorf("q1 = %d with status %+v, want %d and nothing queued", dirSizes(l)["q1"], st, sizeNested+sizeA)
+	}
+
+	// A folder last opened more than two weeks ago is let go, and forgotten.
+	backdate(s, 46*time.Minute)
+	s.cache.mu.Lock()
+	s.cache.opened[roots.Key(filepath.Join(root, "p"))] = time.Now().Add(-openedFor - time.Minute)
+	s.cache.mu.Unlock()
+	s.refresh(time.Now())
+	if got, want := queue(), []string{"/q/q1"}; !slices.Equal(got, want) {
+		t.Errorf("queue = %v, want %v", got, want)
+	}
+	if _, ok := s.cache.opened[roots.Key(filepath.Join(root, "p"))]; ok {
+		t.Error("p is still remembered as opened")
+	}
+
+	// What was opened survives a restart.
+	s.drain(context.Background())
+	s.Close()
+	again := New(s.cfg, s.roots, t.Logf)
+	defer again.Close()
+	if at, ok := again.cache.opened[roots.Key(filepath.Join(root, "q"))]; !ok || time.Since(at) > time.Minute {
+		t.Errorf("q opened at %v, %v after a restart", at, ok)
+	}
+}
+
+// The timer runs while nobody is watching, and only with the setting on.
+func TestTheRefreshTimerRunsForAnEmptyRoom(t *testing.T) {
+	old := refreshEvery
+	refreshEvery = 5 * time.Millisecond
+	defer func() { refreshEvery = old }()
+	root, s := refreshTree(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go s.Loop(ctx)
+	sizedAt := func() time.Time {
+		c, _ := s.cache.get(roots.Key(filepath.Join(root, "q", "q1")))
+		return c.at
+	}
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); !ok(); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("gave up waiting for %s", what)
+			}
+		}
+	}
+
+	backdate(s, 46*time.Minute)
+	before := sizedAt()
+	time.Sleep(50 * time.Millisecond)
+	if sizedAt() != before {
+		t.Fatal("refreshed while someone was watching")
+	}
+	s.Watching(false)
+	waitFor("q1 to be walked again", func() bool { return time.Since(sizedAt()) < time.Minute })
+
+	s.Watching(true)
+	time.Sleep(20 * time.Millisecond) // any tick already under way
+	backdate(s, 46*time.Minute)
+	before = sizedAt()
+	time.Sleep(50 * time.Millisecond)
+	if sizedAt() != before || s.Status().Queued != 0 {
+		t.Error("refreshed with a viewer back")
+	}
+
+	// With the setting off there is no timer at all.
+	_, off := refreshTree(t)
+	off.cfg.StorageRefresh = false
+	off.Watching(false)
+	if off.idle || len(off.watch) != 0 {
+		t.Error("with the refresh off, an empty room still started its timer")
 	}
 }

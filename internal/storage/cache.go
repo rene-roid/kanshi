@@ -53,15 +53,19 @@ func (s sized) after(old sized) sized {
 type cache struct {
 	path string // "" keeps it in memory only
 
-	mu    sync.Mutex
-	dirs  map[string]map[string]sized // parent key → name key → size
-	dirty bool
+	mu   sync.Mutex
+	dirs map[string]map[string]sized // parent key → name key → size
+	// When each folder was last listed, which is what the background
+	// refresh keeps fresh. Entries older than openedFor are dropped.
+	opened map[string]time.Time
+	dirty  bool
 }
 
 // cacheFile is the on-disk form. gob needs exported fields.
 type cacheFile struct {
 	Version int
 	Dirs    map[string]map[string]cacheEntry
+	Opened  map[string]int64 // unix seconds; missing from older files
 }
 
 // A file written before PrevSize and PrevAt existed decodes with both zero,
@@ -79,7 +83,7 @@ type cacheEntry struct {
 // starts it empty. It is then written straight away, so a path that cannot be
 // written to is reported now rather than after the first walk.
 func openCache(path string) (*cache, error) {
-	c := &cache{path: path, dirs: map[string]map[string]sized{}}
+	c := &cache{path: path, dirs: map[string]map[string]sized{}, opened: map[string]time.Time{}}
 	if path == "" {
 		return c, nil
 	}
@@ -102,6 +106,9 @@ func openCache(path string) (*cache, error) {
 					m[name] = s
 				}
 				c.dirs[parent] = m
+			}
+			for key, at := range file.Opened {
+				c.opened[key] = time.Unix(at, 0)
 			}
 			return c, nil
 		}
@@ -138,6 +145,13 @@ func (c *cache) save() error {
 			m[name] = e
 		}
 		file.Dirs[parent] = m
+	}
+	c.forget(time.Now().Add(-openedFor))
+	if len(c.opened) > 0 {
+		file.Opened = make(map[string]int64, len(c.opened))
+		for key, at := range c.opened {
+			file.Opened[key] = at.Unix()
+		}
 	}
 	c.dirty = false
 	c.mu.Unlock()
@@ -247,6 +261,57 @@ func (c *cache) store(key string, t *tree, at time.Time, rootKeys []string) {
 		}
 		c.set(keys[i], s)
 	}
+}
+
+// open records that dir was just listed.
+func (c *cache) open(dir string, at time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opened[dir] = at
+	c.dirty = true
+}
+
+// forget drops the folders last listed before cutoff. The caller holds mu.
+func (c *cache) forget(cutoff time.Time) {
+	for key, at := range c.opened {
+		if at.Before(cutoff) {
+			delete(c.opened, key)
+			c.dirty = true
+		}
+	}
+}
+
+// dueDir is a folder listed lately, and those of its subfolders whose sizes
+// are getting old, by name key.
+type dueDir struct {
+	key    string
+	names  []string
+	opened time.Time
+}
+
+// due finds, most recently listed first, the folders listed since openedAfter
+// that have a subfolder measured before sizedBefore. Folders listed earlier
+// than that are forgotten. It reads nothing but the cache, and allocates
+// nothing when nothing is due.
+func (c *cache) due(openedAfter, sizedBefore time.Time) []dueDir {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.forget(openedAfter)
+	var out []dueDir
+	for key, at := range c.opened {
+		var names []string
+		for name, s := range c.dirs[key] {
+			if s.at.Before(sizedBefore) {
+				names = append(names, name)
+			}
+		}
+		if len(names) > 0 {
+			slices.Sort(names)
+			out = append(out, dueDir{key: key, names: names, opened: at})
+		}
+	}
+	slices.SortFunc(out, func(a, b dueDir) int { return b.opened.Compare(a.opened) })
+	return out
 }
 
 // prune forgets the subfolders of dir that are no longer there, so a folder

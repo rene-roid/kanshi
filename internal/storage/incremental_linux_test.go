@@ -693,7 +693,7 @@ func TestARescanCatchesAnOldFileGrownInPlace(t *testing.T) {
 		t.Fatalf("status = %+v, want a, b, c and d queued once each", st)
 	}
 	for _, q := range s.queue {
-		if !q.full || !q.urgent {
+		if !q.full || q.kind != urgent {
 			t.Errorf("%s is queued as %+v, want an urgent full walk", q.label, q)
 		}
 	}

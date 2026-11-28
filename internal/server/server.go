@@ -230,7 +230,7 @@ func (s *Server) Poll(ctx context.Context) {
 				// Sizes that were only being refreshed can wait until
 				// someone is looking again.
 				idling = true
-				s.storage.DropStale()
+				s.storage.Watching(false)
 			}
 			// Nobody is watching. The timer is only a safety net: waking
 			// here does nothing but check again, and the baselines are only
@@ -256,7 +256,10 @@ func (s *Server) Poll(ctx context.Context) {
 			}
 			continue
 		}
-		idling = false
+		if idling {
+			idling = false
+			s.storage.Watching(true)
+		}
 
 		s.sampleOnce(ctx)
 		if ctx.Err() != nil {

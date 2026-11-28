@@ -235,6 +235,14 @@ func deprioritise() {
 	backupOnce.Do(enableBackupPrivilege)
 }
 
+// ioPriority has nothing to add on Windows: background mode already puts a
+// walk's I/O at the lowest priority there is.
+func ioPriority(bool) {}
+
+// ioBusy is false: Windows has no counterpart to the kernel's pressure
+// figures that is as cheap to read.
+func ioBusy() bool { return false }
+
 func enableBackupPrivilege() {
 	var token syscall.Token
 	proc, _ := syscall.GetCurrentProcess()

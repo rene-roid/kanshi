@@ -42,6 +42,10 @@ services:
       KANSHI_STORAGE_EXCLUDE: "${KANSHI_STORAGE_EXCLUDE:-}"
       # Share of one core, in percent, the walk may average. 100 = unthrottled.
       KANSHI_STORAGE_CPU: "${KANSHI_STORAGE_CPU:-10}"
+      # on: while nobody is watching, keep folders opened in the last 14
+      # days measured, at 2% of one core, so opening them later measures
+      # nothing. Off means a disk nobody is looking at is never read.
+      KANSHI_STORAGE_REFRESH: "${KANSHI_STORAGE_REFRESH:-off}"
       KANSHI_TREE_DEPTH: "${KANSHI_TREE_DEPTH:-4}"
 
       # Days of stats to keep for the history timeline. Empty means off, which

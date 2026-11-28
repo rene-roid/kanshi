@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -120,15 +121,34 @@ type Listing struct {
 
 /* ── scanner ────────────────────────────────────────────────────────────── */
 
+// jobKind is why a folder is walked, lowest first. A walk that stands in for
+// several folders is of the highest kind among them.
+type jobKind uint8
+
+const (
+	// Keeping a folder someone opened lately fresh for the next visit,
+	// while nobody is looking. Paced at backgroundCPU, at the idle I/O
+	// class, behind everything else, and never held over anything else:
+	// a walk somebody asks for stops it.
+	background jobKind = iota
+	// Refreshing a size already on screen. Given up once nobody is
+	// watching.
+	stale
+	// Someone is waiting for this size: the folder has none yet, or a
+	// rescan was asked for.
+	urgent
+)
+
+// Share of one core, in percent, a background walk may average, whatever
+// KANSHI_STORAGE_CPU says: nobody is waiting for it.
+const backgroundCPU = 2
+
 // job is one folder waiting to be walked.
 type job struct {
 	path  string // as read, links resolved
 	key   string // roots.Key(path), the cache key
 	label string // as the host knows it
-	// Someone is waiting for this size: the folder has none yet, or a rescan
-	// was asked for. A walk that only refreshes an old size is not urgent,
-	// and is given up once nobody is watching.
-	urgent bool
+	kind  jobKind
 	// Read every directory rather than trusting the index of the last walk:
 	// a rescan asked for by hand, which is the one way to catch a file
 	// written in place that the index cannot see.
@@ -144,7 +164,7 @@ type Scanner struct {
 	logf  func(string, ...any)
 
 	mu    sync.Mutex
-	queue []job // most urgent first
+	queue []job // urgent first, background last
 	// The keys in queue, so whether a folder is covered by something queued
 	// is a lookup per ancestor rather than a pass over the queue.
 	queued  map[string]struct{}
@@ -171,12 +191,20 @@ type Scanner struct {
 	// wake tells Loop there is work. Buffered by one so a signal is never
 	// lost and no sender ever blocks.
 	wake chan struct{}
+
+	// With StorageRefresh, idle says nobody is watching, and watch tells
+	// Loop it changed, to start or stop the refresh timer.
+	idle  bool
+	watch chan struct{}
 }
 
 // New loads the cache at cfg.StorageCache. A cache that cannot be written is
 // not fatal: sizes are then kept in memory, and walked again after a restart.
 func New(cfg config.Config, r *roots.Resolver, logf func(string, ...any)) *Scanner {
-	s := &Scanner{cfg: cfg, roots: r, logf: logf, queued: map[string]struct{}{}, wake: make(chan struct{}, 1)}
+	s := &Scanner{
+		cfg: cfg, roots: r, logf: logf, queued: map[string]struct{}{},
+		wake: make(chan struct{}, 1), watch: make(chan struct{}, 1),
+	}
 	c, err := openCache(cfg.StorageCache)
 	if err != nil {
 		logf("storage cache %s: %v — folder sizes will not survive a restart", cfg.StorageCache, err)
@@ -373,7 +401,7 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 	dirKey := roots.Key(o.dir)
 	cached := s.cache.children(dirKey)
 	present := make(map[string]bool, len(o.subdirs))
-	var missing, stale []job
+	var missing, refresh []job
 	var oldest, since time.Time
 	var grown int64
 	now := time.Now()
@@ -402,7 +430,7 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 			oldest = c.at
 		}
 		if s.cfg.StorageInterval > 0 && now.Sub(c.at) > s.cfg.StorageInterval {
-			stale = append(stale, s.job(o.dir, name))
+			refresh = append(refresh, s.job(o.dir, name))
 		}
 	}
 	out.Size += out.FileBytes
@@ -413,6 +441,7 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 	}
 
 	s.cache.prune(dirKey, cached, present, s.rootKeys())
+	s.cache.open(dirKey, now)
 	// Fully sized, this folder's total is now as fresh as its oldest part, and
 	// its parent's listing picks that up from the cache. What it came to
 	// before is worked out from its parts too, rather than from whatever was
@@ -429,8 +458,8 @@ func (s *Scanner) List(rootIdx int, rel string) (Listing, bool) {
 		}
 		s.cache.put(dirKey, total)
 	}
-	s.enqueue(missing, true)
-	s.enqueue(stale, false)
+	s.enqueue(missing, urgent)
+	s.enqueue(refresh, stale)
 	return out, true
 }
 
@@ -452,7 +481,7 @@ func (s *Scanner) Rescan(rootIdx int, rel string) (Status, bool) {
 		j.full = true
 		jobs = append(jobs, j)
 	}
-	s.enqueue(jobs, true)
+	s.enqueue(jobs, urgent)
 	return s.Status(), true
 }
 
@@ -463,37 +492,55 @@ func (s *Scanner) job(dir, name string) job {
 
 /* ── the walk queue ─────────────────────────────────────────────────────── */
 
-// enqueue adds folders to walk. A folder inside one that is already queued or
-// being walked is left to that walk, and queued folders inside a new one are
-// dropped in its favour. Urgent jobs, the ones a listing is waiting on, go to
-// the front, and so does a queued folder that already covers one.
+// enqueue adds folders to walk, all of one kind. A folder inside one that is
+// already queued or being walked is left to that walk, and queued folders
+// inside a new one are dropped in its favour. Urgent jobs, the ones a listing
+// is waiting on, go to the front, and so does a queued folder that already
+// covers one. Background jobs go behind everything else.
 //
 // Whatever ends up doing the work takes on what was asked of the folders it
 // stands in for: the walk already running, a queued folder that moves up, or
-// a new folder that replaces queued ones. A walk is urgent if any of them
-// was, and full if any of them was. A walk running from the index cannot
+// a new folder that replaces queued ones. A walk is of the highest kind among
+// them, and full if any of them was. A walk running from the index cannot
 // become a full one part-way, so a full walk inside it is queued after it.
+//
+// A background walk under way stops for anything else, and goes back in the
+// queue to be walked again from the start. It runs at a fiftieth of a core,
+// and nobody should wait behind that.
 //
 // A folder with twenty thousand subfolders queues them all in one call, under
 // the lock every live frame takes, so each job costs a few map lookups (its
 // ancestors against the queued keys) and the queue is rebuilt once per call.
-func (s *Scanner) enqueue(jobs []job, urgent bool) {
+func (s *Scanner) enqueue(jobs []job, kind jobKind) {
 	if len(jobs) == 0 {
 		return
 	}
 	s.mu.Lock()
+	in := make([]job, 0, len(jobs)+1)
 	var cur *job
 	if s.current != nil && !s.stopped {
-		cur = s.current
+		if s.current.kind == background && kind != background {
+			s.stopped = true
+			if s.stop != nil {
+				s.stop()
+			}
+			in = append(in, *s.current)
+		} else {
+			cur = s.current
+		}
 	}
+	for _, j := range jobs {
+		j.kind = kind
+		in = append(in, j)
+	}
+
 	// What this call puts in the queue, in the order given. A folder that was
 	// already queued and only moves up front is a bare key here, carrying
 	// what it absorbed, and is filled in from the queue below.
 	var batch []job
 	added := map[string]int{} // new folders, by their place in batch
 	moved := map[string]int{}
-	for _, j := range jobs {
-		j.urgent = urgent
+	for _, j := range in {
 		// Nothing queued is inside anything else queued, so at most one
 		// queued folder covers this one.
 		cover, covered := j.key, true
@@ -516,14 +563,14 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 		default:
 			i, isNew := added[cover]
 			if !isNew {
-				if !j.urgent && !j.full {
-					continue
+				if j.kind == background && !j.full {
+					continue // nothing to add to what is queued
 				}
 				var isMoved bool
 				if i, isMoved = moved[cover]; !isMoved {
 					i = len(batch)
 					moved[cover] = i
-					batch = append(batch, job{key: cover})
+					batch = append(batch, job{key: cover, kind: background})
 				}
 			}
 			batch[i].absorb(j)
@@ -552,7 +599,19 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 			delete(s.queued, k)
 		}
 	}
-	kept := s.queue[:0]
+	// Urgent jobs this call is for go first, then everything else as it was
+	// queued, with background jobs always last.
+	var front, middle, back []job
+	put := func(j job, first bool) {
+		switch {
+		case first:
+			front = append(front, j)
+		case j.kind == background:
+			back = append(back, j)
+		default:
+			middle = append(middle, j)
+		}
+	}
 	for _, q := range s.queue {
 		i, isMoved := moved[q.key]
 		if isMoved {
@@ -562,57 +621,74 @@ func (s *Scanner) enqueue(jobs []job, urgent bool) {
 		case inside:
 			batch[by].absorb(q)
 			delete(s.queued, q.key)
-		case isMoved && batch[i].urgent:
+		case isMoved && batch[i].kind == urgent:
 			batch[i] = q
 		default:
-			// Asked for a full walk, not moved: it keeps its place.
+			// Raised to a full walk or out of the background, but not moved
+			// up front: it keeps its place in its run.
 			if isMoved {
 				batch[i].key = ""
 			}
-			kept = append(kept, q)
+			put(q, false)
 		}
 	}
-	clear(s.queue[len(kept):])
-	var front, back []job
 	for _, j := range batch {
-		if _, still := s.queued[j.key]; !still {
-			continue
-		}
-		if urgent && j.urgent {
-			front = append(front, j)
-		} else {
-			back = append(back, j)
+		if _, still := s.queued[j.key]; still {
+			put(j, kind == urgent && j.kind == urgent)
 		}
 	}
-	s.queue = append(append(front, kept...), back...)
+	queue := make([]job, 0, len(front)+len(middle)+len(back))
+	s.queue = append(append(append(queue, front...), middle...), back...)
 	s.mu.Unlock()
-	select {
-	case s.wake <- struct{}{}:
-	default: // already pending
-	}
+	signal(s.wake)
 }
 
 // absorb has j do the walk o was queued for as well.
 func (j *job) absorb(o job) {
-	j.urgent = j.urgent || o.urgent
+	j.kind = max(j.kind, o.kind)
 	j.full = j.full || o.full
 }
 
-// DropStale gives up on the walks nobody is waiting for: the ones that would
-// only refresh a size that is already shown. The server calls it when the
-// last browser has gone. Left alone, a page opened for ten seconds after six
-// hours away would have every top-level folder walked again, at full
-// throttle share, for an empty room.
+func signal(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default: // already pending
+	}
+}
+
+// Watching tells the scanner whether anyone has the dashboard open. The
+// server calls it when its poller goes idle and when it wakes again.
 //
+// When the last viewer goes, the walks nobody is waiting for are given up:
+// the ones that would only refresh a size that is already shown. Left alone,
+// a page opened for ten seconds after six hours away would have every
+// top-level folder walked again, at full throttle share, for an empty room.
 // A stale walk already running is stopped and records nothing, so what the
 // cache holds for that folder stays whole and is found stale again next time.
-// Folders with no size yet, and rescans somebody asked for, carry on.
-func (s *Scanner) DropStale() {
+// Folders with no size yet, rescans somebody asked for and background walks
+// carry on.
+//
+// With StorageRefresh on, an empty room is also when the refresh timer runs.
+func (s *Scanner) Watching(watching bool) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if !watching {
+		s.dropStale()
+	}
+	changed := s.cfg.StorageRefresh && s.idle == watching
+	if changed {
+		s.idle = !watching
+	}
+	s.mu.Unlock()
+	if changed {
+		signal(s.watch)
+	}
+}
+
+// dropStale gives up on the stale walks. The caller holds mu.
+func (s *Scanner) dropStale() {
 	kept := s.queue[:0]
 	for _, q := range s.queue {
-		if q.urgent {
+		if q.kind != stale {
 			kept = append(kept, q)
 		} else {
 			delete(s.queued, q.key)
@@ -620,7 +696,7 @@ func (s *Scanner) DropStale() {
 	}
 	clear(s.queue[len(kept):])
 	s.queue = kept
-	if s.current != nil && !s.current.urgent && !s.stopped {
+	if s.current != nil && s.current.kind == stale && !s.stopped {
 		s.stopped = true
 		if s.stop != nil {
 			s.stop()
@@ -644,12 +720,21 @@ func parentKey(key string) (string, bool) {
 }
 
 // next takes the most urgent job off the queue, or reports that there is
-// none left. The job leaves the queue and becomes current in one step, so a
-// listing in between can neither queue a folder inside it a second time nor
-// see the queue briefly empty.
+// none to start now: the queue is empty, or holds only background walks and
+// the disk is too busy for them. The job leaves the queue and becomes current
+// in one step, so a listing in between can neither queue a folder inside it a
+// second time nor see the queue briefly empty.
 func (s *Scanner) next() (job, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.queue) > 0 && s.queue[0].kind == background {
+		s.mu.Unlock()
+		busy := ioBusy()
+		s.mu.Lock()
+		if busy && len(s.queue) > 0 && s.queue[0].kind == background {
+			return job{}, false
+		}
+	}
 	if len(s.queue) == 0 {
 		return job{}, false
 	}
@@ -668,19 +753,44 @@ func (s *Scanner) next() (job, bool) {
 }
 
 // Loop walks queued folders as they arrive. Listings are what fill the
-// queue, so with nobody looking it sleeps.
+// queue, so with nobody looking it sleeps, unless StorageRefresh is on: then
+// a timer looks once a minute for folders to keep fresh, and nothing else
+// runs until one is due.
 func (s *Scanner) Loop(ctx context.Context) {
+	var timer *time.Ticker
+	var tick <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.watch:
+			s.mu.Lock()
+			idle := s.idle
+			s.mu.Unlock()
+			if idle && timer == nil {
+				timer = time.NewTicker(refreshEvery)
+				tick = timer.C
+			} else if !idle && timer != nil {
+				timer.Stop()
+				timer, tick = nil, nil
+			}
+			continue
+		case now := <-tick:
+			// What it queues wakes the walk.
+			s.refresh(now)
+			continue
 		case <-s.wake:
 		}
 		s.drain(ctx)
 	}
 }
 
-// drain walks until the queue is empty, then saves the cache.
+// drain walks until there is nothing to start, then saves the cache.
 //
 // Linux applies setpriority(PRIO_PROCESS) and ioprio_set to the calling
 // thread, and Windows' background mode is per thread too, so the goroutine is
@@ -689,6 +799,7 @@ func (s *Scanner) Loop(ctx context.Context) {
 // for the poller to land on.
 func (s *Scanner) drain(ctx context.Context) {
 	done := make(chan struct{})
+	walked := false
 	go func() {
 		defer close(done)
 		runtime.LockOSThread()
@@ -701,17 +812,88 @@ func (s *Scanner) drain(ctx context.Context) {
 				s.save()
 				return
 			}
+			walked = true
+			s.pace(w, j.kind)
 			s.walkOne(ctx, w, j)
 		}
 	}()
 	select {
 	case <-done:
 	case <-ctx.Done():
+		return
 	}
 	// A walk's scratch space (the inode set, the BFS frontier) dwarfs what is
 	// kept. Hand it back to the kernel now instead of letting it sit in the
 	// heap until the next one.
-	debug.FreeOSMemory()
+	if walked {
+		debug.FreeOSMemory()
+	}
+}
+
+// pace sets the walk thread up for one job: its share of a core, and on
+// Linux its disk priority. A background walk gets the idle I/O class, which
+// only reaches the disk when nothing else wants it; anything else gets the
+// lowest best-effort level, since a busy box could starve it outright.
+func (s *Scanner) pace(w *walker, kind jobKind) {
+	if kind == background {
+		w.pace.setShare(backgroundCPU)
+	} else {
+		w.pace.setShare(s.cfg.StorageCPU)
+	}
+	ioPriority(kind == background)
+}
+
+/* ── keeping opened folders fresh ───────────────────────────────────────── */
+
+// Folders listed longer ago than this are no longer kept fresh, and
+// forgotten.
+const openedFor = 14 * 24 * time.Hour
+
+// How often the refresh timer looks. A variable so a test need not wait.
+var refreshEvery = time.Minute
+
+// refresh queues a background walk of every subfolder of a recently opened
+// folder that will go stale within the next quarter of StorageInterval, most
+// recently opened first, so the next visit finds it fresh and walks nothing.
+// Finding none costs a pass over the cache in memory; finding some, a look at
+// the disk's pressure first.
+func (s *Scanner) refresh(now time.Time) {
+	if s.cfg.StorageInterval <= 0 {
+		return
+	}
+	due := s.cache.due(now.Add(-openedFor), now.Add(-s.cfg.StorageInterval*3/4))
+	if len(due) == 0 || ioBusy() {
+		return
+	}
+	rootKeys := s.rootKeys()
+	excluded := s.excludes()
+	var jobs []job
+	for _, d := range due {
+		if !slices.ContainsFunc(rootKeys, func(r string) bool { return below(r, d.key) }) {
+			continue // no longer under any root
+		}
+		for _, name := range d.names {
+			key := joinKey(d.key, name)
+			if slices.Contains(rootKeys, key) || isExcluded(key, excluded) {
+				continue
+			}
+			jobs = append(jobs, job{path: key, key: key, label: s.roots.HostPath(key)})
+		}
+	}
+	s.enqueue(jobs, background)
+	// Folders queued a minute ago and held back by a busy disk are not new,
+	// and enqueue says nothing about them.
+	signal(s.wake)
+}
+
+// isExcluded reports whether key or any folder above it is excluded.
+func isExcluded(key string, excluded map[string]bool) bool {
+	for ok := len(excluded) > 0; ok; key, ok = parentKey(key) {
+		if excluded[key] {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Scanner) newWalker() *walker {
