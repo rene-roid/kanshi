@@ -203,7 +203,7 @@ Set `KANSHI_WEB_DIR=./web` to serve it from disk while editing.
 ## Releasing
 
 Releases are made by the **Release** workflow, run by hand: *Actions → Release → Run workflow*, enter a version
-such as `v0.4.0`. It runs the full test suite on Linux and Windows, builds the Windows and Linux executables
+such as `v0.5.0`. It runs the full test suite on Linux and Windows, builds the Windows and Linux executables
 (x64 and ARM64), pushes a multi-arch image to `ghcr.io/rene-roid/kanshi`, and publishes a GitHub release with
 the executables, checksums and install notes. The npm launcher is published separately: bump `version` in
 `package.json` to match, then `npm publish`. After the very first release, set the package's visibility to
