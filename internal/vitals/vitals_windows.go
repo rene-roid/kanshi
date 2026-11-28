@@ -276,9 +276,11 @@ func (s *sysState) reopenDisks() {
 
 // Windows keeps no load average, and its only CPU temperature source (the
 // ACPI thermal zone over WMI) needs an administrator and is wrong on most
-// desktop boards. Both are left null; the dashboard hides them.
+// desktop boards, and Windows has no pressure stall information. All three
+// are left null; the dashboard hides them.
 func (r *Reader) loadAvg() *[3]float64  { return nil }
 func (r *Reader) temperature() *float64 { return nil }
+func (r *Reader) pressure() *Pressure   { return nil }
 
 func (r *Reader) uptime() float64 {
 	ms, _, _ := procGetTickCount64.Call()

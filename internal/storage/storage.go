@@ -8,6 +8,9 @@
 // too, so drilling further in is usually instant. Nothing is walked at
 // startup or for a page nobody has open, and the cache outlives restarts.
 //
+// On Linux a walk also leaves an index of every directory it read, and the
+// next walk of that folder only reads the ones that have changed since.
+//
 // Sizes are what files occupy on disk (st_blocks on Linux, the allocation
 // size on Windows), so they match `du` rather than apparent size, and
 // hard-linked files are counted once per walk.
@@ -139,6 +142,9 @@ type Scanner struct {
 
 	// When the cache last went to disk. Only the walk thread touches it.
 	saved time.Time
+	// An index that cannot be written costs a full walk next time and nothing
+	// else, so it is said once and not per walk.
+	indexFailed sync.Once
 
 	// progressDone changes once per directory, far more often than anything
 	// else here, so it and its total are plain atomics rather than going
@@ -658,6 +664,12 @@ func (s *Scanner) newWalker() *walker {
 		progress: &s.progressDone,
 		pace:     newThrottle(s.cfg.StorageCPU),
 		rd:       newDirReader(),
+		// Beside the cache as it ended up: in memory, there is no index.
+		index: newIndexStore(s.cache.path, func(err error) {
+			s.indexFailed.Do(func() {
+				s.logf("storage index: %v — folders will be measured in full each time", err)
+			})
+		}),
 	}
 }
 

@@ -127,6 +127,16 @@ main { max-width: var(--page-max); margin: 0 auto; padding: 12px var(--pad-r) 28
 .minitable dt { color: var(--text-muted); font-size: 12px; }
 .minitable dd { margin: 0; font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; color: var(--text-secondary); }
 
+/* A stall that matters gets a weight and a dot as well as a colour: amber text
+   would not clear contrast on the light surface, and colour alone is no signal. */
+.stall.warn, .stall.crit { font-weight: 650; color: var(--text-primary); }
+.stall.warn::before, .stall.crit::before {
+  content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+  margin-right: 4px; vertical-align: 1px;
+}
+.stall.warn::before { background: var(--status-warning); }
+.stall.crit::before { background: var(--status-critical); }
+
 /* Per-core bars: nominal categories, so one hue for all of them — the height
    already carries the value and a ramp would double-encode it. */
 .cores { display: flex; align-items: stretch; gap: 2px; height: 34px; margin-top: 14px; }
@@ -261,6 +271,14 @@ main { max-width: var(--page-max); margin: 0 auto; padding: 12px var(--pad-r) 28
 .ctr-tbl td:first-child { max-width: 0; width: 45%; }
 .ctr-name { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ctr-sub { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Lifecycle flags. Text stays at full contrast in both themes; only the outline
+   carries the colour, so nothing leans on amber or red type. */
+.badge {
+  display: inline-block; margin-right: 6px; padding: 0 5px; line-height: 15px;
+  font-size: 10px; font-weight: 600; letter-spacing: .01em;
+  color: var(--text-secondary); border: 1px solid var(--baseline); border-radius: 8px;
+}
+.badge.bad { color: var(--text-primary); border-color: var(--status-critical); }
 .ctr-bar { height: 3px; border-radius: 2px; background: var(--track-ok); margin-top: 5px; overflow: hidden; }
 .ctr-bar i { display: block; height: 100%; background: var(--series-1); border-radius: 2px; transition: width .3s ease; }
 /* Port mappings. These sit in the same quiet register as .ctr-sub above: 11px,

@@ -38,3 +38,6 @@ func TestLoadAndTemperatureAreAbsent(t *testing.T) {
 		t.Error("Windows has neither; they must be null so the page hides them")
 	}
 }
+
+// Windows has no pressure baseline to step back.
+func rewindPressure(*Reader) {}

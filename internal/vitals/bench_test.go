@@ -17,6 +17,7 @@ func BenchmarkSample(b *testing.B) {
 		r.sys.cpuAt = r.sys.cpuAt.Add(-time.Second)
 		r.prevNet.at = r.prevNet.at.Add(-time.Second)
 		r.prevDisk.at = r.prevDisk.at.Add(-time.Second)
+		rewindPressure(r)
 		r.Sample()
 	}
 }

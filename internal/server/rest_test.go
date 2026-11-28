@@ -17,10 +17,10 @@ import (
 	"github.com/rene-roid/kanshi/internal/dockerstats"
 )
 
-// fakeDocker answers the two calls a sample makes, counting them. The listing
+// fakeDocker answers the calls a sample makes, counting them. The listing
 // is slow, so concurrent samples overlap the way they do against a busy daemon.
 type fakeDocker struct {
-	lists, stats atomic.Int64
+	lists, stats, inspects atomic.Int64
 }
 
 func startFakeDocker(t *testing.T, containers int) (*fakeDocker, string) {
@@ -47,6 +47,11 @@ func startFakeDocker(t *testing.T, containers int) (*fakeDocker, string) {
 		io.WriteString(w, b.String())
 	})
 	mux.HandleFunc("/v1.43/containers/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/json") {
+			f.inspects.Add(1)
+			io.WriteString(w, `{"RestartCount":2,"State":{}}`)
+			return
+		}
 		f.stats.Add(1)
 		fmt.Fprintf(w, `{"cpu_stats":{"cpu_usage":{"total_usage":1},"system_cpu_usage":%d,"online_cpus":4},"memory_stats":{"usage":1000,"limit":2000}}`, time.Now().UnixNano())
 	})
@@ -100,6 +105,10 @@ func TestConcurrentRestReadsShareOneSample(t *testing.T) {
 	}
 	if n := fd.stats.Load(); n != 31 {
 		t.Errorf("10 concurrent reads made %d stats calls, want 31", n)
+	}
+	// The first pass inspects only its share of the containers, once.
+	if n := fd.inspects.Load(); n != 3 {
+		t.Errorf("10 concurrent reads made %d inspect calls, want 3 (a twelfth of 31, rounded up)", n)
 	}
 	for i, n := range counts {
 		if n != 31 && n != -1 {

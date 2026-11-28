@@ -2,6 +2,7 @@ package vitals
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"sort"
 	"strings"
@@ -24,6 +25,7 @@ const devicesEvery = time.Minute
 // buffer instead of a fresh one per file.
 type sysState struct {
 	stat, meminfo, netdev, diskstats, loadavg, temp procFile
+	psi                                             psiState
 
 	buf    []byte
 	fields [][]byte
@@ -516,6 +518,107 @@ func (r *Reader) uptime() float64 {
 		return 0
 	}
 	return float64(time.Now().UnixNano())/1e9 - r.sys.bootTime
+}
+
+/* ── pressure stall information ─────────────────────────────────────────── */
+
+// How long to leave pressure alone after a kernel without it (or with psi=0)
+// has said no, so a box that will never have it is not asked every tick.
+const psiRetry = 5 * time.Minute
+
+// pressureDir is a variable so a test can stand in files it controls.
+var pressureDir = "/proc/pressure"
+
+// psiState holds the three pressure files and the totals the last tick read.
+type psiState struct {
+	cpu, io, mem procFile
+
+	// prev is cpu some, io some, io full, memory some, memory full: the kernel's
+	// own microsecond totals of time stalled.
+	prev    [5]uint64
+	at      time.Time
+	have    bool
+	held    *Pressure // a published Pressure is never changed, only replaced
+	nextTry time.Time
+}
+
+// pressure reports how much of the time since the last call work sat waiting.
+//
+// The files' avg10 figures are the kernel's own moving average over a window
+// that matches nothing else on the page, so the totals are differenced over
+// the tick instead, like every other rate. The first reading only sets the
+// baseline, and a window too short to divide by repeats the last answer.
+func (r *Reader) pressure() *Pressure {
+	s := &r.sys
+	now := time.Now()
+	if now.Before(s.psi.nextTry) {
+		return nil
+	}
+	var cur [5]uint64
+	if !r.readPressure(&cur) {
+		p := &s.psi
+		for _, f := range []*procFile{&p.cpu, &p.io, &p.mem} {
+			if f.open {
+				syscall.Close(f.fd)
+				f.open = false
+			}
+		}
+		p.have, p.held, p.nextTry = false, nil, now.Add(psiRetry)
+		return nil
+	}
+	p := &s.psi
+	if !p.have {
+		p.prev, p.at, p.have = cur, now, true
+		return nil
+	}
+	dt := now.Sub(p.at)
+	if dt < minDT {
+		return p.held
+	}
+	share := func(i int) float64 {
+		return round1(math.Min(diff(cur[i], p.prev[i])/float64(dt.Microseconds())*100, 100))
+	}
+	p.held = &Pressure{CPU: share(0), IO: share(1), IOFull: share(2), Mem: share(3), MemFull: share(4)}
+	p.prev, p.at = cur, now
+	return p.held
+}
+
+func (r *Reader) readPressure(cur *[5]uint64) bool {
+	s := &r.sys
+	var ok bool
+	if cur[0], _, ok = parsePressure(s.read(&s.psi.cpu, pressureDir+"/cpu")); !ok {
+		return false
+	}
+	if cur[1], cur[2], ok = parsePressure(s.read(&s.psi.io, pressureDir+"/io")); !ok {
+		return false
+	}
+	cur[3], cur[4], ok = parsePressure(s.read(&s.psi.mem, pressureDir+"/memory"))
+	return ok
+}
+
+// parsePressure picks the total= counters out of
+//
+//	some avg10=0.00 avg60=0.00 avg300=0.00 total=12345
+//	full avg10=0.00 avg60=0.00 avg300=0.00 total=678
+//
+// A kernel old enough to have no "full" line for cpu gives zero for it.
+func parsePressure(b []byte) (some, full uint64, ok bool) {
+	for len(b) > 0 {
+		var line []byte
+		line, b = nextLine(b)
+		kind, rest, _ := bytes.Cut(line, []byte(" "))
+		_, total, found := bytes.Cut(rest, []byte("total="))
+		if !found {
+			continue
+		}
+		switch string(kind) {
+		case "some":
+			some, ok = atou(total), true
+		case "full":
+			full = atou(total)
+		}
+	}
+	return some, full, ok
 }
 
 /* ── allocation-free parsing ────────────────────────────────────────────── */

@@ -80,6 +80,20 @@ type CPU struct {
 	Load  *[3]float64 `json:"load"`
 	Count int         `json:"count"`
 	Temp  *float64    `json:"temp"`
+	// Pressure is null where the platform has no pressure stall information,
+	// and for the one tick that has nothing to measure against yet.
+	Pressure *Pressure `json:"pressure"`
+}
+
+// Pressure is the share of wall time, in percent over the last tick, that work
+// was stalled waiting for a resource. "Some" means at least one task was
+// waiting; "full" means every task was, so nothing got done.
+type Pressure struct {
+	CPU     float64 `json:"cpu"`
+	IO      float64 `json:"io"`
+	IOFull  float64 `json:"io_full"`
+	Mem     float64 `json:"mem"`
+	MemFull float64 `json:"mem_full"`
 }
 
 type Memory struct {
@@ -127,6 +141,7 @@ func (r *Reader) Prime() {
 	rate(&r.prevNet, &r.netRate, rx, tx, ok)
 	read, write, ok := r.diskCounters()
 	rate(&r.prevDisk, &r.diskRate, read, write, ok)
+	r.pressure()
 }
 
 // Sample takes one full reading of the host.
@@ -143,6 +158,7 @@ func (r *Reader) Sample() Sample {
 	net := rate(&r.prevNet, &r.netRate, rx, tx, netOK)
 	read, write, diskOK := r.diskCounters()
 	disk := rate(&r.prevDisk, &r.diskRate, read, write, diskOK)
+	stall := r.pressure()
 
 	var mean float64
 	if len(cores) > 0 {
@@ -159,11 +175,12 @@ func (r *Reader) Sample() Sample {
 	return Sample{
 		TS: float64(time.Now().UnixNano()) / 1e9,
 		CPU: CPU{
-			Percent: mean,
-			Cores:   cores,
-			Load:    r.loadAvg(),
-			Count:   len(cores),
-			Temp:    r.temperature(),
+			Percent:  mean,
+			Cores:    cores,
+			Load:     r.loadAvg(),
+			Count:    len(cores),
+			Temp:     r.temperature(),
+			Pressure: stall,
 		},
 		Memory:      mem,
 		Swap:        sw,

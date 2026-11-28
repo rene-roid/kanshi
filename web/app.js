@@ -78,6 +78,22 @@
 
   /* ── processor card ─────────────────────────────────────────────────── */
   const coreEls = [];
+  // Time spent waiting, as the kernel counts it. Only "full" stalls (nothing
+  // got done) say the box is struggling, so only those get a flag. CPU "some"
+  // sits at 40–60% on a busy host that is perfectly fine: it stays plain.
+  function stall(n) { return n === 0 ? "0%" : (n < 10 ? n.toFixed(1) : n.toFixed(0)) + "%"; }
+  function stallPart(name, pct, tip) {
+    const cls = severity(pct, 5, 20);
+    return '<span class="stall ' + cls + '" title="' + escapeHtml(tip) + '">' + name + " " + stall(pct) + "</span>";
+  }
+  function waitingRow(p) {
+    const parts = [
+      '<span title="' + escapeHtml("Some task was waiting for a core " + stall(p.cpu) + " of the time") + '">cpu ' + stall(p.cpu) + "</span>",
+      stallPart("disk", p.io_full, "Every task was waiting on the disk " + stall(p.io_full) + " of the time (some: " + stall(p.io) + ")"),
+      stallPart("memory", p.mem_full, "Every task was waiting on memory " + stall(p.mem_full) + " of the time (some: " + stall(p.mem) + ")"),
+    ];
+    return parts.join(" · ");
+  }
   function renderCpu(v) {
     const cpu = v.cpu;
     setHTML($("#cpu-hero"), cpu.percent.toFixed(0) + '<span class="hero-unit">%</span>');
@@ -85,10 +101,11 @@
     const hot = cpu.temp !== null && cpu.temp !== undefined;
     $("#cpu-meta").textContent = cpu.count + " cores" + (hot ? " · " + cpu.temp + "°C" : "");
 
-    // Windows keeps no load average, so the row is left out rather than
-    // showing three zeros that look like a measurement.
+    // Windows keeps no load average or pressure figures, so those rows are left
+    // out rather than showing zeros that look like a measurement.
     const aux = [
       cpu.load ? ["Load avg", cpu.load.map((n) => n.toFixed(2)).join("  ")] : null,
+      cpu.pressure ? ["Waiting", waitingRow(cpu.pressure)] : null,
       ["Net", "↓" + shortRate(v.network.rx) + "  ↑" + shortRate(v.network.tx)],
       ["Disk", "↓" + shortRate(v.diskio.read) + "  ↑" + shortRate(v.diskio.write)],
     ].filter(Boolean);
@@ -239,6 +256,24 @@
   }
   function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
 
+  // Small flags in the sub-line, only for what says something: a container
+  // that crash-looped overnight looks healthy by morning, and these are the
+  // only trace. They come first so a narrow row truncates the status, not them.
+  function badge(text, title, bad) {
+    return '<span class="badge' + (bad ? " bad" : "") + '" title="' + escapeHtml(title) + '">' + escapeHtml(text) + "</span>";
+  }
+  function badges(c) {
+    const out = [];
+    if (c.restarts > 0) {
+      out.push(badge("↻ " + c.restarts, c.restarts === 1 ? "restarted once" : "restarted " + c.restarts + " times", false));
+    }
+    if (c.oom_killed) out.push(badge("out of memory", "Last stopped because it ran out of memory", true));
+    if (c.health === "unhealthy" && c.failing > 0) {
+      out.push(badge("failing " + c.failing + "×", "The health check has failed " + c.failing + " times in a row", true));
+    }
+    return out.join("");
+  }
+
   function fillRow(row, c) {
     const running = c.state === "running";
     const bad = c.health === "unhealthy" || (!running && c.state !== "exited");
@@ -247,7 +282,7 @@
     // where it can be skimmed past rather than eating the name column.
     const sub = [c.project, running ? c.status : c.state + " · " + c.status].filter(Boolean).join(" · ");
     setHTML(row.head, '<div class="name-cell"><i class="dot ' + dot + '"></i><span class="ctr-name">' +
-      escapeHtml(c.name) + '</span></div><div class="ctr-sub">' + escapeHtml(sub) + "</div>" + portLine(c));
+      escapeHtml(c.name) + '</span></div><div class="ctr-sub">' + badges(c) + escapeHtml(sub) + "</div>" + portLine(c));
     // Bar width is capped at one full core so a 300% spike stays readable.
     const width = Math.min(100, c.cpu) + "%";
     if (row.bar.style.width !== width) row.bar.style.width = width;
