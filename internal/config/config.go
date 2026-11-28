@@ -58,6 +58,11 @@ type Config struct {
 	// Share of one core, in percent, the walk may average. It sleeps between
 	// directories to stay under it. 0 or 100+ means unthrottled.
 	StorageCPU float64
+	// Keep the folders listed in the last two weeks measured while nobody
+	// is watching, at a fiftieth of a core, so opening them later walks
+	// nothing. Off by default: like history, it reads the disk for an
+	// empty room.
+	StorageRefresh bool
 
 	// How many levels below a walked folder are cached from the same walk.
 	// Anything deeper is walked when it is opened.
@@ -141,6 +146,7 @@ func Load(flags Flags) Config {
 		StorageExclude:    l.list("KANSHI_STORAGE_EXCLUDE", ""),
 		StorageMinRescan:  l.seconds("KANSHI_STORAGE_MIN_RESCAN", 30*time.Second, time.Second, 366*day),
 		StorageCPU:        l.number("KANSHI_STORAGE_CPU", 10, 1, 100),
+		StorageRefresh:    l.onOff("KANSHI_STORAGE_REFRESH", false),
 		TreeDepth:         l.int("KANSHI_TREE_DEPTH", 4, 1, 32),
 		StorageCache:      l.string("KANSHI_STORAGE_CACHE", defaultCacheFile("storage.cache")),
 		HistoryRetention:  historyDays,
@@ -285,6 +291,21 @@ func (l *lookup) days(name string) (time.Duration, Source) {
 
 func (l *lookup) ignore(name, value, want, def string) {
 	l.warnings = append(l.warnings, fmt.Sprintf("ignoring %s=%q, which is not %s; using %s", name, value, want, def))
+}
+
+// onOff reads a switch: on, off, or the usual spellings of either.
+func (l *lookup) onOff(name string, def bool) bool {
+	v, _ := l.get(name)
+	switch strings.ToLower(v) {
+	case "":
+		return def
+	case "on", "true", "yes", "1":
+		return true
+	case "off", "false", "no", "0":
+		return false
+	}
+	l.ignore(name, v, "on or off", map[bool]string{true: "on", false: "off"}[def])
+	return def
 }
 
 func (l *lookup) list(name, def string) []string {

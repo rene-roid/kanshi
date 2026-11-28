@@ -2,6 +2,9 @@ package storage
 
 import (
 	"errors"
+	"os"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -231,16 +234,53 @@ func join(dir, name string) string {
 const (
 	ioprioWhoProcess = 1
 	ioprioClassBE    = 2
+	ioprioClassIdle  = 3
 	ioprioClassShift = 13
 )
 
 // deprioritise puts the calling thread at the back of the queue for both the
 // CPU (nice 19) and the disk (lowest best-effort I/O priority), so a rescan
-// never makes the at-a-glance numbers stutter. The idle I/O class would be
-// gentler still, but on a busy box it can starve the walk outright.
+// never makes the at-a-glance numbers stutter.
 func deprioritise() {
 	_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19)
-	syscall.RawSyscall(syscall.SYS_IOPRIO_SET, ioprioWhoProcess, 0, ioprioClassBE<<ioprioClassShift|7)
+	ioPriority(false)
+}
+
+// ioPriority sets the calling thread's disk priority. The idle class only
+// reaches the disk when nothing else wants it, so on a busy box it can starve
+// a walk outright: it is kept for walks nobody is waiting for.
+func ioPriority(idle bool) {
+	prio := uintptr(ioprioClassBE<<ioprioClassShift | 7)
+	if idle {
+		prio = ioprioClassIdle << ioprioClassShift
+	}
+	syscall.RawSyscall(syscall.SYS_IOPRIO_SET, ioprioWhoProcess, 0, prio)
+}
+
+// pressureFile is a variable so a test can stand in a file it controls.
+var pressureFile = "/proc/pressure/io"
+
+// ioBusy reports whether every task has been stalled on the disk more than
+// 5% of the time over the last ten seconds, the kernel's "full avg10". That
+// is no time for a walk nobody is waiting for. A kernel without pressure
+// files, or booted with psi=0, never says so.
+func ioBusy() bool {
+	b, err := os.ReadFile(pressureFile)
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		rest, ok := strings.CutPrefix(line, "full avg10=")
+		if !ok {
+			continue
+		}
+		if i := strings.IndexByte(rest, ' '); i >= 0 {
+			rest = rest[:i]
+		}
+		v, err := strconv.ParseFloat(rest, 64)
+		return err == nil && v > 5
+	}
+	return false
 }
 
 // processCPU is the user+system time of the whole process: the walk's own

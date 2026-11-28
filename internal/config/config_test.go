@@ -201,3 +201,21 @@ func TestSaveValueKeepsTheFileMode(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageRefreshIsAnOnOffSwitch(t *testing.T) {
+	file := filepath.Join(t.TempDir(), FileName)
+	if cfg := Load(Flags{File: file}); cfg.StorageRefresh {
+		t.Error("the background refresh should be off unless asked for")
+	}
+	for v, want := range map[string]bool{"on": true, "ON": true, "true": true, "1": true, "yes": true, "off": false, "false": false, "0": false, "no": false} {
+		t.Setenv("KANSHI_STORAGE_REFRESH", v)
+		if cfg := Load(Flags{File: file}); cfg.StorageRefresh != want || len(cfg.Warnings) != 0 {
+			t.Errorf("KANSHI_STORAGE_REFRESH=%s gives %v with warnings %q, want %v", v, cfg.StorageRefresh, cfg.Warnings, want)
+		}
+	}
+	t.Setenv("KANSHI_STORAGE_REFRESH", "sometimes")
+	cfg := Load(Flags{File: file})
+	if cfg.StorageRefresh || len(cfg.Warnings) != 1 || !strings.HasSuffix(cfg.Warnings[0], "using off") {
+		t.Errorf("KANSHI_STORAGE_REFRESH=sometimes gives %v with warnings %q, want off and one warning", cfg.StorageRefresh, cfg.Warnings)
+	}
+}

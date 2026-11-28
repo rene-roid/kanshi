@@ -104,11 +104,11 @@ func (f *frontier) reset() {
 	f.dirs = f.dirs[:0]
 }
 
-// walk sizes one folder. With an index from the last walk of it, only the
-// directories that changed since are read in full, and the result is the tree
-// a full walk would give.
-func (w *walker) walk(ctx context.Context, rootPath string) (*tree, error) {
-	p := w.begin(rootPath, false)
+// walk sizes one folder. With an index from the last walk of it, and unless
+// full is set, only the directories that changed since are read in full, and
+// the result is the tree a full walk would give.
+func (w *walker) walk(ctx context.Context, rootPath string, full bool) (*tree, error) {
+	p := w.begin(rootPath, full)
 	t, err := w.bfs(ctx, rootPath, p)
 	if p == nil || err != nil || p.done() {
 		return t, err
@@ -304,10 +304,8 @@ const throttleEvery = 2048
 const throttlePause = 2 * time.Second
 
 func newThrottle(percent float64) *throttle {
-	t := &throttle{share: percent / 100, now: time.Now, used: processCPU}
-	if t.share <= 0 {
-		t.share = 1
-	}
+	t := &throttle{now: time.Now, used: processCPU}
+	t.setShare(percent)
 	t.timer = time.NewTimer(time.Hour)
 	t.timer.Stop()
 	t.sleep = func(ctx context.Context, d time.Duration) error {
@@ -321,6 +319,13 @@ func newThrottle(percent float64) *throttle {
 	}
 	t.mark, t.cpu = t.now(), t.used()
 	return t
+}
+
+// setShare changes the share from the next check on. What is owed is kept.
+func (t *throttle) setShare(percent float64) {
+	if t.share = percent / 100; t.share <= 0 {
+		t.share = 1
+	}
 }
 
 func (t *throttle) wait(ctx context.Context, ops int) error {

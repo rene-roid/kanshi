@@ -18,14 +18,15 @@ retransmission takes by default.
 The storage map follows the same rule, one folder at a time. Nothing is walked at startup. Opening a folder reads
 that one directory, and each subfolder's size comes from a small cache file. Only a subfolder the cache has
 never seen, or has not measured for `KANSHI_STORAGE_INTERVAL` (six hours), is walked, and only its own subtree.
-Only the folder someone opened is ever refreshed, so a disk nobody is looking at is never read.
+Only the folder someone opened is ever refreshed, so a disk nobody is looking at is never read. The one exception
+is asked for by name: [keeping opened folders fresh](#keeping-opened-folders-fresh-if-asked).
 
 Refreshing stops with the viewer too. After six hours every folder in `/` is stale, so opening the page queues a
 walk of each one: the whole root filesystem, 3.9 million inodes on the homeserver. A ten-second glance used to
 leave that running for minutes. Now, when the poller goes idle, walks that would only replace a size already on
 screen are dropped from the queue, and one that is running is stopped without recording anything, so the old size
 stays and is found stale again next time. A folder that has no size at all, and a rescan asked for by hand, are
-still finished: someone asked for those.
+still finished: someone asked for those. So are background refreshes, which are meant for an empty room.
 
 This matters more than it sounds. On the homeserver this was written for, the previous version scanned every
 30 minutes whether or not anyone was watching: each scan read ~2.8 GB of directory metadata from disk (the 96 MB
@@ -72,6 +73,15 @@ missing, unreadable or from another version is simply started over. It lives in 
 in the image (a volume, since the root filesystem is read-only), or the systemd unit's `CacheDirectory`. If it
 cannot be written, kanshi logs it and keeps sizes in memory instead.
 
+**What grew.** The question a filling disk asks is where it went recently, not what is big: big and old is usually
+known and fine. So each entry keeps one earlier size beside the current one, and when it was measured, and the
+page shows the difference. A walk that measures a folder again moves the old size into that slot only when it is
+at least an hour older than the new one. Otherwise the slot is kept, so pressing Rescan twice does not turn every
+change into +0. A folder whose entry is dropped (it disappeared, or a walk went deeper than it before) starts with
+nothing to compare against. The total of an open folder is not a walk of its own, so its earlier size is worked
+out from its parts: its size less what its subfolders grew by, as of the oldest of their earlier measurements.
+That is two more numbers an entry, about 16 bytes; a cache file from before decodes with both at zero.
+
 ## Measuring a folder again costs what changed
 
 A folder's size goes stale after `KANSHI_STORAGE_INTERVAL`, and measuring it again used to mean doing all of it
@@ -112,8 +122,10 @@ cover that, in order:
 
 What is left is this: a file smaller than 1 GiB that nobody had written to for two days, and that is then written
 in place, is counted at its old size until the next full walk of the folder it is in. That can be up to 24 hours,
-and longer if nobody opens the storage map, since nothing is measured for an empty room. **Rescan** does not
-shorten it: a rescan walks from the index too.
+and longer if nobody opens the storage map, since nothing is measured for an empty room. **Rescan** is the way to
+see it sooner: a rescan reads every directory rather than trusting the index, and leaves a fresh one behind. A
+folder that is already queued when a rescan covers it becomes a full walk too. One that is being walked from its
+index right then cannot change course, so the full walk is queued to follow it.
 
 **Hard links.** A file with several names is counted once per walk, wherever the walk meets it first, so what a
 directory holding one adds up to depends on the rest of the walk. Such a directory is read in full every time. A
@@ -153,9 +165,9 @@ still counts.
 ## History is a line per record, in hourly files
 
 With history on, kanshi records what the processor, memory and container cards show every
-`KANSHI_HISTORY_INTERVAL` (30 s), and the page grows a timeline to scroll back through them. This is the one
-feature that breaks the rule above: recording has to sample whether or not anyone is watching, so it is off by
-default. It is turned on from the dashboard's History button, or with `KANSHI_HISTORY_DAYS`. The button follows
+`KANSHI_HISTORY_INTERVAL` (30 s), and the page grows a timeline to scroll back through them. This is one of the
+two features that break the rule above, [the other](#keeping-opened-folders-fresh-if-asked) being the storage
+refresh: recording has to sample whether or not anyone is watching, so it is off by default. It is turned on from the dashboard's History button, or with `KANSHI_HISTORY_DAYS`. The button follows
 the same rules as the network setting below: only from this computer, and not when the environment sets it.
 Turning it off stops the recorder and keeps what was recorded; turning it back on picks it up again, minus
 whatever has aged out. While a browser keeps the poller busy, a record reuses its latest frame. Once the poller is idle, the
@@ -175,8 +187,44 @@ for a year.
 The three leading numbers are all the timeline draws, so they are read into memory at startup and kept for the
 whole retention window, about 16 bytes a record. A frame is only read back when someone picks a moment, from the
 one file that holds it. Zoomed out past one point per pixel, each point is the busiest record in its stretch:
-averaging would sand off the spike you went looking for. The storage map has no history. Folder sizes are
-measured on demand, not over time.
+averaging would sand off the spike you went looking for. The storage map has no history beyond each folder's one
+earlier size. Folder sizes are measured on demand, not over time.
+
+## Keeping opened folders fresh, if asked
+
+Refreshing only while someone looks has a price at the moment of looking: after six hours away, opening the page
+starts the walks it then waits for, and the processor card shows them. With `KANSHI_STORAGE_REFRESH=on` that work
+moves to when nobody is looking, a little at a time, so a page opened later finds every size fresh and queues
+nothing. This is the second feature that knowingly breaks "a disk nobody is looking at is never read", after
+history, and it is off by default for the same reason.
+
+- **What.** Only folders someone listed in the last 14 days, kept as a map of folder → when, in the cache file. A
+  folder nobody opened is still never read, and one not opened for two weeks is forgotten.
+- **When.** Only while the poller is idle. The server tells the scanner when it goes idle and when it wakes, and
+  only then does a one-minute timer exist. With the setting off there is no timer at all. Each minute it looks in
+  the cache, in memory, for subfolders of those folders measured more than three quarters of
+  `KANSHI_STORAGE_INTERVAL` ago, and queues them, most recently opened folder first. Usually there are none, and
+  that is all a minute costs.
+- **How hard.** A background walk runs on the same thread at nice 19, held to 2% of one core by the same throttle
+  that carries what it owes from one pause to the next, and on Linux at the idle I/O class, which only reaches the
+  disk when nothing else wants it. It walks from the index like any refresh, so a folder that has not changed costs
+  a stat per directory.
+- **Behind everything.** Background walks queue behind every other walk, are not given up when the last viewer
+  leaves, and give way to anything else: a listing or rescan that queues a walk stops the background one under way,
+  which goes back in the queue and starts over later, at the front if the new walk was inside it.
+- **Not on a busy disk.** On Linux, before each background walk the scanner reads `/proc/pressure/io`. If every
+  task was stalled on the disk more than 5% of the last ten seconds ("full avg10"), the walk waits for the next
+  minute. A kernel without the file has no gate.
+
+Measured in a container with the production limits, sizing `/usr` (21,000 directories) with
+`KANSHI_STORAGE_INTERVAL=120`, after `/` and `/lib` were opened and the page closed. With the refresh on, the four
+idle minutes after cost 403 ms of CPU: one background round of `/usr`, about 250 ms spread over 17 seconds (1.5% of
+a core while it ran), and the image's health check, 35 ms once a minute, which runs either way. Opening `/` after
+that queued nothing and took 1.7 ms. With it off, the same four minutes cost 152 ms, all health checks, and opening
+`/` then queued all ten folders and walked them, about 270 ms at the foreground share. The interval there is far
+shorter than anyone would set, to fit a round in four minutes: due at 90 s and looked for once a minute, a size can
+reach 150 s before it is walked again, and the open above found its oldest at 118 s. At the default six hours
+there are 90 minutes to spare.
 
 ## Listening decides who can connect
 
@@ -306,7 +354,8 @@ the lowest best-effort I/O class on Linux, or in `THREAD_MODE_BACKGROUND` on Win
 memory priority together). Both are per-thread settings, and the runtime retires that thread when the walk ends
 rather than handing it to the poller. Low priority only matters when something else wants the CPU, so the walk
 also measures the process's CPU time (its garbage collection included) and sleeps every couple of thousand entries
-to average `KANSHI_STORAGE_CPU` (10% of one core by default). Time spent waiting on the disk counts as idle.
+to average `KANSHI_STORAGE_CPU` (10% of one core by default), or 2% for a background refresh. Time spent waiting
+on the disk counts as idle.
 
 That count runs inside a directory as well as across them, because one directory can be most of a walk. No single
 sleep is longer than two seconds, and what it does not cover is carried into the next one rather than written

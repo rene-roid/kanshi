@@ -399,7 +399,9 @@
   // have no size yet and sort last.
   function viewItems() {
     const l = listing;
-    const out = l.dirs.map((d) => ({ name: d.name, size: d.size, kind: "dir", pending: !!d.pending }));
+    const out = l.dirs.map((d) => ({
+      name: d.name, size: d.size, kind: "dir", pending: !!d.pending, prev: d.prev, prevAt: d.prev_at,
+    }));
     if (showFiles) {
       let named = 0;
       l.files.forEach((f) => { out.push({ name: f.name, size: f.size, kind: "file" }); named += f.size; });
@@ -644,11 +646,36 @@
     renderMeta();
   }
 
+  // What a folder grew or shrank by since the measurement before its last,
+  // or null when that is not worth a glance: less than 1% of the folder or
+  // 100 MB, whichever is more. Without the floor every row would carry a +0 B.
+  const GROWTH_MIN = 100 * KB * KB, GROWTH_SHARE = 0.01;
+  function growth(size, prev, prevAt) {
+    if (prev === undefined || prev === null || !prevAt) return null;
+    const d = size - prev;
+    if (Math.abs(d) < Math.max(GROWTH_MIN, Math.max(size, prev) * GROWTH_SHARE)) return null;
+    return (d > 0 ? "+" : "−") + bytes(Math.abs(d));
+  }
+  function since(t, withTime) {
+    const d = new Date(t * 1000);
+    const day = d.toLocaleDateString([], withTime ? { weekday: "short", day: "numeric", month: "short" } : { day: "numeric", month: "short" });
+    return "since " + day + (withTime ? " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "");
+  }
+  function growthCell(d) {
+    const text = growth(d.size, d.prev, d.prevAt);
+    if (!text) return "";
+    const when = escapeHtml(since(d.prevAt, true));
+    return ' <span class="delta" title="' + when + '">' + text +
+      '<span class="visually-hidden"> ' + when + "</span></span>";
+  }
+
   function renderMeta() {
     if (!listing) return;
     const parts = [];
     if (listing.pending) parts.push("sizing " + plural(listing.pending, "folder") + "…");
     else if (listing.sized_at) parts.push("sized " + ago(listing.sized_at));
+    const grew = !listing.pending && growth(listing.size, listing.prev, listing.prev_at);
+    if (grew) parts.push(grew + " " + since(listing.prev_at, false));
     if (listing.unreadable) parts.push("⚠ " + plural(listing.unreadable, "unreadable dir") + " not counted");
     if (storage && storage.error) parts.push("⚠ " + storage.error);
     $("#stor-meta").textContent = parts.join(" · ");
@@ -687,7 +714,7 @@
         escapeHtml(d.name) + "</span></div></td>" +
         (d.pending
           ? '<td class="num muted">sizing…</td><td class="num muted">—</td></tr>'
-          : '<td class="num">' + bytes(d.size) + "</td>" +
+          : '<td class="num">' + bytes(d.size) + growthCell(d) + "</td>" +
             '<td class="num">' + share.toFixed(1) + "%</td></tr>");
     }
     storTbody.innerHTML = html || '<tr><td colspan="3" class="muted">Empty</td></tr>';

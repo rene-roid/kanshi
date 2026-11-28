@@ -140,6 +140,7 @@ Precedence is: flag, then environment, then file, then the default.
 | `KANSHI_STORAGE_INTERVAL` | | `21600` | Seconds a folder's size is trusted before opening the folder above it measures it again |
 | `KANSHI_STORAGE_MIN_RESCAN` | | `30` | Seconds within which **Rescan** leaves a just-measured folder alone |
 | `KANSHI_STORAGE_CPU` | | `10` | Share of one core, in %, measuring folders may use. `100` = unthrottled |
+| `KANSHI_STORAGE_REFRESH` | | `off` | `on` keeps the folders opened in the last 14 days measured while nobody is watching, at 2% of one core and the idle disk priority, so opening them later measures nothing. Like history, it reads the disk when nobody is looking |
 | `KANSHI_TREE_DEPTH` | | `4` | Folder levels remembered from each measurement; deeper folders are measured when you open them |
 | `KANSHI_STORAGE_CACHE` | | `~/.cache/kanshi/storage.cache`, `%LocalAppData%\kanshi\storage.cache`; `/data/storage.cache` in the image | Where folder sizes are cached, so a restart does not measure them again. On Linux the `storage.cache.idx` folder beside it remembers every directory measured, so measuring a folder again only reads the ones that changed |
 | `KANSHI_HISTORY_DAYS` | | `0` (off) | Days of CPU, memory and container stats to keep, so the page can scroll back through them. Recording samples whether or not anyone is watching. The **History** button on the dashboard turns it on and off, from this computer only |
@@ -172,8 +173,12 @@ Nothing is scanned up front. Opening a folder lists it on the spot, and each sub
 cache file; the ones it has never seen, or not for six hours, are measured in the background, at the lowest CPU
 and disk priority and throttled to a tenth of one core. The first visit to `/` still measures most of the disk
 once. After that, opening a folder is instant, restarts included, and only folders someone opens are measured
-again, and only while someone is looking: re-measuring stops when the last browser leaves. **Rescan** re-measures
-the folders on screen.
+again, and only while someone is looking: re-measuring stops when the last browser leaves. With
+`KANSHI_STORAGE_REFRESH=on` it works the other way round: the folders opened in the last two weeks are measured
+again while nobody is looking, a little at a time, so opening the page costs nothing. **Rescan** re-measures
+the folders on screen, reading every file again, which also catches a file that was written in place. Next to
+each size the table shows what that folder grew or shrank by since the measurement before (at least an hour
+earlier), when it is more than 1% of the folder or 100 MB.
 
 ## Updating
 
