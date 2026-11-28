@@ -34,7 +34,9 @@ func frameN(t *testing.T, raw json.RawMessage) int {
 // frames included, and each direction of At lands on the right one.
 func TestRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	base := time.Now().Add(-time.Hour).Truncate(time.Hour)
+	// Two hours back, so the last record, 68 minutes on, is still in the
+	// past: a record more than maxAhead into the future is refused.
+	base := time.Now().Add(-2 * time.Hour).Truncate(time.Hour)
 	s := open(t, dir, 24*time.Hour)
 	for i := range 10 {
 		// Straddles an hour boundary, so there are two segments.
