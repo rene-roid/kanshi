@@ -77,6 +77,12 @@ mod daemon {
         streams: Vec<UnixStream>,
         conns: Vec<UnixStream>,
         hang: bool,
+        /// A container the daemon never finishes describing.
+        stuck: Option<String>,
+        /// One it hangs up on instead.
+        dropped: Option<String>,
+        /// How long describing one takes.
+        slow: Duration,
         cpu: u64,
     }
 
@@ -115,9 +121,13 @@ mod daemon {
                         s.streams.push(c.try_clone().unwrap());
                         ("events", Some(String::new()))
                     } else if path.contains("/containers/json") {
-                        let ids: Vec<String> =
-                            s.containers.keys().map(|id| format!(r#"{{"Id":"{id}","Labels":{{}}}}"#)).collect();
-                        ("list", Some(format!("[{}]", ids.join(","))))
+                        let ids = s.containers.iter().map(|(id, details)| {
+                            let state = if details.contains("exited") { "exited" } else { "running" };
+                            format!(
+                                r#"{{"Id":"{id}","Names":["/{id}-1"],"State":"{state}","Status":"{state} so far"}}"#
+                            )
+                        });
+                        ("list", Some(format!("[{}]", ids.collect::<Vec<_>>().join(","))))
                     } else if path.contains("/stats") {
                         s.cpu += 1_000_000;
                         let cpu = s.cpu;
@@ -131,10 +141,19 @@ mod daemon {
                         ("inspect", s.containers.get(&id).cloned())
                     };
                     *s.asked.entry(what).or_default() += 1;
-                    if s.hang {
+                    if s.hang || what == "inspect" && s.stuck.as_ref() == Some(&id) {
                         return;
                     }
+                    if what == "inspect" && s.dropped.as_ref() == Some(&id) {
+                        let _ = c.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    let slow = match what {
+                        "inspect" => s.slow,
+                        _ => Duration::ZERO,
+                    };
                     drop(s);
+                    thread::sleep(slow);
                     if what == "events" {
                         return;
                     }
@@ -257,5 +276,83 @@ mod daemon {
         assert_eq!((r.error.as_str(), r.unavailable), ("Docker did not answer in time.", false));
         let start = Instant::now();
         assert!(!c.sample(MACHINE).error.is_empty() && start.elapsed() < PATIENCE / 2, "nor waited for every reading");
+    }
+
+    #[test]
+    fn one_container_that_cannot_be_described_does_not_hide_the_others() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        d.put("aaa", "web", "running", "");
+        d.put("bbb", "db", "running", "");
+        d.put("ccc", "job", "running", "");
+        d.put("ddd", "app", "running", "");
+        // An answer that is not what was expected, one that never comes, and
+        // a connection that is closed in its place.
+        d.0.lock().unwrap().containers.insert("bbb".into(), r#"{"Name":"/db-1","RestartCount":-1}"#.into());
+        d.0.lock().unwrap().stuck = Some("ccc".into());
+        d.0.lock().unwrap().dropped = Some("ddd".into());
+        let mut c = Client::new(&host, "", 2);
+        eventually("all of them looked at", || {
+            let r = c.sample(MACHINE);
+            assert_eq!((r.error.as_str(), r.total, r.running), ("", 4, 4));
+            names(&r) == ["bbb-1", "ccc-1", "ddd-1", "web"] && c.session.as_ref().unwrap().changed.is_empty()
+        });
+        let asked = d.asked("inspect");
+        let r = c.sample(MACHINE);
+        assert_eq!(d.asked("inspect"), asked, "nor is it tried at every reading");
+        let known: Vec<bool> = r.containers.iter().map(|c| !c.no_stats).collect();
+        assert_eq!((known, r.containers[0].status.as_str()), (vec![false, false, false, true], "running so far"));
+
+        // One is looked at again when something happens to it.
+        d.0.lock().unwrap().stuck = None;
+        d.tell("start", "ccc");
+        eventually("its details", || names(&c.sample(MACHINE)) == ["bbb-1", "ddd-1", "job", "web"]);
+
+        // A new one is there though it cannot be described, and one that was
+        // known and stops does not go on as running.
+        d.put("eee", "new", "running", "");
+        d.0.lock().unwrap().stuck = Some("eee".into());
+        d.0.lock().unwrap().dropped = Some("aaa".into());
+        d.put("aaa", "web", "exited", "");
+        d.tell("create", "eee");
+        d.tell("die", "aaa");
+        eventually("both", || {
+            let r = c.sample(MACHINE);
+            names(&r) == ["bbb-1", "ddd-1", "eee-1", "job", "aaa-1"] && r.containers[4].state == "exited"
+        });
+    }
+
+    #[test]
+    fn many_slow_answers_do_not_hold_up_a_reading() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        (0..20).for_each(|i| d.put(&format!("id{i:02}"), &format!("svc{i:02}"), "running", ""));
+        d.0.lock().unwrap().slow = PATIENCE / 5;
+        let mut c = Client::new(&host, "", 2);
+        let start = Instant::now();
+        let r = c.sample(MACHINE);
+        assert!(start.elapsed() < 3 * PATIENCE, "{:?}", start.elapsed());
+        assert_eq!((r.error.as_str(), r.total), ("", 20));
+        eventually("the rest", || c.sample(MACHINE).containers.iter().all(|c| c.name.starts_with("svc")));
+        assert_eq!((d.asked("list"), d.asked("inspect")), (1, 20));
+    }
+
+    #[test]
+    fn a_connection_closed_while_it_was_idle_is_opened_again() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        d.put("aaa", "web", "running", "");
+        let mut c = Client::new(&host, "", 2);
+        assert_eq!(c.sample(MACHINE).total, 1);
+        // Only the one for questions: the events are never idle for a proxy.
+        let _ = d.0.lock().unwrap().conns[0].shutdown(std::net::Shutdown::Both);
+        d.put("aaa", "web", "exited", "");
+        d.tell("die", "aaa");
+        eventually("the event", || {
+            let r = c.sample(MACHINE);
+            assert_eq!(r.error, "");
+            r.running == 0
+        });
+        assert_eq!(d.asked("list"), 1);
     }
 }
