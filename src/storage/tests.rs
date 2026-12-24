@@ -124,6 +124,27 @@ fn only_what_a_walk_would_reach_can_be_listed() {
     assert_eq!(settled(&s, "a").dirs.len(), 2);
 }
 
+#[test]
+fn a_root_can_be_left_out() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    disk.file("b/in/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.storage_roots.push(format!("In={}", disk.path().join("b/in").display()));
+    let s = scanner(&cfg);
+    let mut shown = |exclude: &[&str]| {
+        let paths = exclude.iter().map(|p| disk.path().join(p).to_string_lossy().into());
+        cfg.settings.storage_exclude = paths.collect();
+        s.configure(&cfg.settings);
+        s.snapshot().roots.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&["b/in"]), ["Root"]);
+    assert_eq!(shown(&["b"]), ["Root"]);
+    assert_eq!(shown(&["a", "b/in/x"]), ["Root", "In"]);
+    assert!(shown(&[""]).is_empty());
+    assert!(s.list(0, "").is_none() && s.rescan(0, "").is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn what_is_left_out_can_be_written_with_a_link() {

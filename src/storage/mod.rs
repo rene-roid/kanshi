@@ -310,15 +310,18 @@ impl Scanner {
         }
     }
 
+    /// Not the ones that are left out, or in a folder that is.
     fn root_dirs(&self) -> Vec<RootDir> {
         let list = self.roots.roots();
+        let excluded = lock(&self.excluded).clone();
         let real = list.iter().map(|r| {
             // Windows would answer with a \\?\ path, and its links are
             // followed by whatever opens them.
             let real = if cfg!(windows) { roots::clean(&r.path) } else { fs::canonicalize(&r.path).ok()? };
             Path::is_dir(&real).then(|| RootDir { label: r.label.clone(), path: r.path.clone(), real })
         });
-        real.flatten().collect() // one that is not mounted is left out
+        // One that is not mounted is no root either.
+        real.flatten().filter(|r| !excluded.iter().any(|e| below(e, &r.key()))).collect()
     }
 
     fn root_keys(&self) -> Vec<String> {
