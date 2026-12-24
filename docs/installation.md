@@ -67,7 +67,8 @@ KANSHI_PORT=8100
 KANSHI_STORAGE_ROOTS=auto,E:\Media
 ```
 
-Changing the network access from the dashboard's **Network** panel writes this file for you.
+Most of them can be changed on the page instead, under **Settings**; those are kept in `dashboard.env` next to this file
+and win over it.
 
 From a terminal, flags work too:
 
@@ -178,12 +179,13 @@ then `docker compose up -d` again to apply them.
 | `network_mode: host` | Real host network throughput, and the ability to listen on the host's LAN and Tailscale addresses |
 | `/var/run/docker.sock` (read-only) | Container stats |
 | `/` → `/hostfs` (read-only, `rslave`) | The storage map. `rslave` makes drives mounted later appear without a restart |
-| `kanshi-data` → `/data` | The folder size cache, so an update or restart does not measure the disk again, and the index that lets a folder be measured again by reading only what changed in it; the history, when it is on; and `kanshi.env`, where the dashboard saves the Network and History settings |
+| `kanshi-data` → `/data` | The history; the folder size cache, so an update or restart does not measure the disk again, and the index that lets a folder be measured again by reading only what changed in it; and `dashboard.env`, where changes made on the page are saved |
 | `cap_add: DAC_READ_SEARCH` | Read any directory, so the map is complete. Does not allow writing |
 | `read_only`, `cap_drop: ALL`, `no-new-privileges` | Nothing else |
-| `cpus: 1.0`, `mem_limit: 96m` | A ceiling; normal use is a fraction of this |
+| `cpus: 1.0`, `mem_limit: 64m` | A ceiling; normal use is a fraction of this |
+| `memswap_limit: 64m` | The same limit with swap counted in, so none is used. Keep the two equal: see [walking inside a memory limit](design.md#walking-inside-a-memory-limit) |
 
-Pin a version with `KANSHI_VERSION=0.5.0` in `.env`; the default is `latest`.
+Pin a version with `KANSHI_VERSION=0.6.0` in `.env`; the default is `latest`.
 
 To build the image from a checkout instead of pulling it: `docker compose up -d --build`.
 
@@ -217,13 +219,13 @@ By default only the machine kanshi runs on can open it. Choose who else can:
 
 Combine them with commas (`lan,tailscale`). Set it with:
 
-- the **Network** button at the bottom of the dashboard, when it is opened on the machine itself (not
-  available when the setting comes from a flag or the environment, since those would override it on the next
-  start)
+- **Settings** at the bottom of the dashboard, from the machine itself or any device on its private network or
+  tailnet that can already open it (not available when the setting comes from a flag). `KANSHI_SETTINGS=local` allows it
+  only from the machine itself, and `off` from nowhere
 - `--access` on the command line
 - `KANSHI_ACCESS` in the environment, `.env` or `kanshi.env`
 
-Addresses are re-checked every 30 seconds, so kanshi picks up Tailscale connecting after it started, a new
+Kanshi follows the machine's addresses as they change, so it picks up Tailscale connecting after it started, a new
 Wi-Fi network, or a changed DHCP lease without a restart.
 
 If you used an earlier version: the old `KANSHI_HOST` setting still works. `KANSHI_HOST=0.0.0.0` means `all`,
@@ -240,7 +242,12 @@ and a specific address means that address plus localhost.
 | Docker Compose | `docker compose pull && docker compose up -d` |
 | npx | `npx @yuuki824/kanshi@latest update` (`@latest`, so npx does not reuse a cached older launcher) |
 
-Settings files are untouched by an update.
+Settings and history are untouched by an update.
+
+**From 0.5 or earlier.** History is now on by default: set `KANSHI_HISTORY_DAYS=0`, or untick it under Settings, if you
+would rather have none. If you keep your own copy of `docker-compose.yml`, take the new one: the memory limit in it is
+64 MB without swap, and the `GOMEMLIMIT` and `GOMAXPROCS` lines no longer do anything. What was recorded so far is kept.
+The folder size cache is started over once.
 
 ## Uninstalling
 
@@ -262,7 +269,14 @@ Kanshi writes nothing anywhere else.
 **"cannot listen on http://100.x.y.z:8100 yet"** — that address is not up yet (Tailscale still connecting, say).
 Kanshi keeps trying every 30 seconds and logs when it succeeds; there is nothing to do.
 
-**Other devices cannot connect.** Check the address list printed at startup, or the Network panel: it lists
+**Settings are greyed out.** The dialog says why. Usually the page was opened through a reverse proxy or from a public
+address; open it at the machine's own address, or see [`KANSHI_SETTINGS`](../README.md#who-can-change-settings).
+
+**You locked yourself out.** Open the dashboard at `localhost` on the machine itself, which always works, or delete the
+`KANSHI_ACCESS` line from `dashboard.env` and restart. With Compose:
+`docker run --rm -v kanshi_kanshi-data:/data alpine rm /data/dashboard.env && docker compose restart kanshi`.
+
+**Other devices cannot connect.** Check the address list printed at startup, or the Settings dialog: it lists
 every address kanshi is listening on right now. On Windows, check that the firewall prompt was allowed on
 *Private networks* (Windows Security → Firewall → Allow an app). On Linux, check `ufw status` or your firewall.
 
