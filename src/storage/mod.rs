@@ -259,7 +259,12 @@ impl Scanner {
     /// Takes over settings changed from the dashboard.
     pub fn configure(&self, settings: &Settings) {
         self.set_pace(settings);
-        lock(&self.state).due = 0;
+        let mut s = lock(&self.state);
+        s.due = 0;
+        if !settings.storage_refresh {
+            s.queue.drop_all(Kind::Background);
+        }
+        drop(s);
         let new = self.excluded_keys(&settings.storage_exclude);
         let old = std::mem::replace(&mut *lock(&self.excluded), new.clone());
         // Every folder above one that is left out from now on, or is not any
@@ -690,7 +695,9 @@ impl Scanner {
         let mut s = lock(&self.state);
         s.idle = !watching;
         if !watching {
-            s.queue.drop_stale();
+            // A page opened for ten seconds in the morning would otherwise have
+            // every folder on it walked for an empty room.
+            s.queue.drop_all(Kind::Stale);
             let walking = s.walking;
             drop(s);
             if !walking {

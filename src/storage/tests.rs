@@ -370,6 +370,22 @@ fn folders_opened_lately_are_kept_fresh_for_the_next_visit() {
     assert_eq!(s.tend(), None);
 }
 
+#[test]
+fn switching_refresh_off_drops_what_it_had_queued() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.settings.storage_refresh = true;
+    let s = scanner(&cfg);
+    lock(&s.state).walking = true; // so nothing takes it off the queue
+    s.enqueue(s.refreshable(vec![roots::key(&disk.path().join("a").to_string_lossy())]));
+    s.configure(&cfg.settings);
+    assert!(s.status().scanning);
+    cfg.settings.storage_refresh = false;
+    s.configure(&cfg.settings);
+    assert!(!s.status().scanning);
+}
+
 /// None of these takes long enough for a rest of its own.
 #[cfg(target_os = "linux")]
 #[test]

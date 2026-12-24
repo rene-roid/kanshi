@@ -184,13 +184,11 @@ impl Queue {
         self.current.as_ref()
     }
 
-    /// Gives up on every walk that would only refresh a size already known. A
-    /// page opened for ten seconds in the morning would otherwise have every
-    /// folder on it walked for an empty room.
-    pub fn drop_stale(&mut self) {
+    /// Gives up on every walk of one kind.
+    pub fn drop_all(&mut self, kind: Kind) {
         let turns = &mut self.turns;
-        self.jobs.retain(|_, (turn, job)| job.kind != Kind::Stale || turns.remove(turn).is_none());
-        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == Kind::Stale) {
+        self.jobs.retain(|_, (turn, job)| job.kind != kind || turns.remove(turn).is_none());
+        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == kind) {
             c.cancel.cancel();
         }
     }
@@ -329,11 +327,11 @@ mod tests {
         add(&mut q, Background, false, &["/d"]);
         q.next();
         q.next();
-        q.drop_stale();
+        q.drop_all(Stale);
         assert_eq!(list(&q), ["/d b"]);
         assert!(q.current.as_ref().unwrap().cancel.is_set());
         q.next();
-        q.drop_stale();
+        q.drop_all(Stale);
         assert!(!q.current.as_ref().unwrap().cancel.is_set());
     }
 
