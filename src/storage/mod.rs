@@ -410,8 +410,9 @@ impl Scanner {
     }
 
     /// Reads one folder and sizes the folders in it from the cache, queueing a
-    /// walk of each one the cache does not have or has let grow old. None only
-    /// when there is no such root.
+    /// walk of each one the cache does not have or has let grow old, or that a
+    /// clock gone wrong has dated in the future. None only when there is no
+    /// such root.
     pub fn list(self: &Arc<Self>, root: usize, rel: &str) -> Option<Listing> {
         // Files are counted as they go by and only the largest are kept, so a
         // folder of a million takes no more memory than an empty one.
@@ -466,7 +467,7 @@ impl Scanner {
             out.unreadable += s.unreadable;
             dirs = dirs.saturating_add(s.dirs);
             oldest = Some(oldest.map_or(s.at, |t| t.min(s.at)));
-            if !self.interval.is_zero() && now - s.at > self.interval.as_secs() as i64 {
+            if !self.interval.is_zero() && (now - s.at > self.interval.as_secs() as i64 || s.at > now) {
                 jobs.push(self.job(&o, raw, Kind::Stale, false));
             }
             out.dirs.push(DirEntry { name, size: s.size, pending: false, prev: s.prev.into() });
@@ -502,10 +503,11 @@ impl Scanner {
     pub fn rescan(self: &Arc<Self>, root: usize, rel: &str) -> Option<Status> {
         let o = self.open(root, rel, |_, _| {})?;
         let cached = lock(&self.cache).children(&roots::key(&o.path.to_string_lossy()));
-        let recent = unix_time() as i64 - self.min_rescan.as_secs() as i64;
+        let now = unix_time() as i64;
+        let recent = now - self.min_rescan.as_secs() as i64;
         let due = o.dirs.iter().filter(|name| {
             let s = cached.get(&name_key(&String::from_utf8_lossy(name)));
-            s.is_none_or(|s| s.at <= recent)
+            s.is_none_or(|s| s.at <= recent || s.at > now)
         });
         self.enqueue(due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect());
         Some(self.status())

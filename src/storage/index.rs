@@ -110,9 +110,10 @@ pub struct Head {
 
 impl Head {
     /// Whether it is recent enough to walk from. One dated ahead of the clock
-    /// is not: nothing says how old it really is.
+    /// is not: nothing says how old it really is, nor what was given another
+    /// name since.
     fn usable(&self, now: i64) -> bool {
-        now >= self.full_at && now - self.full_at <= FULL_EVERY.as_nanos() as i64
+        now >= self.full_at.max(self.pass_at) && now - self.full_at <= FULL_EVERY.as_nanos() as i64
     }
 
     /// The start of the file. It takes the same room whatever the doubt.
@@ -491,7 +492,7 @@ mod tests {
         assert!(store.open("/b", 7, NOW).is_none(), "of another folder");
         assert!(store.open("/a", 8, NOW).is_none(), "on another filesystem");
         assert!(store.open("/a", 7, NOW + FULL_EVERY.as_nanos() as i64).is_none(), "too old");
-        assert!(store.open("/a", 7, NOW - 2000).is_none(), "from the future");
+        assert!(store.open("/a", 7, NOW - 1).is_none(), "from the future");
         let mut before = fs::read(store.path("/a")).unwrap();
         before[7] = b'2';
         for old in [&before[..], b"KIDX\x01\0\0\0 from another", b"", b"KANSHIX3", b"KANSHIX3\xFF\xFF\xFF\xFF1234"] {

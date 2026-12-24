@@ -210,7 +210,7 @@ impl Cache {
         for (dir, _) in lately {
             for (name, s) in children(&data.folders, dir) {
                 let at = s.at + refresh_after(s.dirs, interval);
-                if at <= now {
+                if at <= now || s.at > now {
                     due.push(join(dir, name));
                 } else {
                     next = Some(next.map_or(at, |n: i64| n.min(at)));
@@ -448,6 +448,7 @@ mod tests {
         c.put(&key("a/new"), sized(1, 10));
         c.put(&key("a/huge"), sized(23, 700_000));
         c.put(&key("a/new/deeper"), sized(50, 10));
+        c.put(&key("b/ahead"), sized(-1, 10));
         c.put(&key("b/x"), sized(5, 10));
         c.put(&key("c/x"), sized(5, 10));
         assert_eq!(c.due(now, six), (vec![], None));
@@ -455,7 +456,7 @@ mod tests {
         c.opened(&key("b"), now - 86_400);
         c.opened(&key("c"), now - 15 * 86_400);
         let (due, next) = c.due(now, six);
-        assert_eq!(due, [key("b/x"), key("a/old")]);
+        assert_eq!(due, [key("b/ahead"), key("b/x"), key("a/old")]);
         assert_eq!(next, Some(now + HOUR), "the huge one, a day after it was last measured");
         assert!(c.dirty && !c.data().opened.contains_key(&key("c")));
     }

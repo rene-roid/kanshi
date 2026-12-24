@@ -195,6 +195,35 @@ fn sizes_are_measured_again_when_they_are_old_or_asked_for() {
 }
 
 #[test]
+fn sizes_from_the_future_are_measured_again() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.storage_min_rescan = Duration::from_secs(60);
+    let s = scanner(&cfg);
+    let before = settled(&s, "").dirs[0].size;
+    let key = roots::key(&disk.path().join("a").to_string_lossy());
+    let ahead = || {
+        let mut cache = lock(&s.cache);
+        let size = cache.get(&key).unwrap();
+        cache.put(&key, Sized { at: size.at + 30 * 86_400, ..size });
+    };
+    let known = || lock(&s.cache).get(&key).unwrap().size;
+    ahead();
+    disk.file("a/y", 100_000);
+    s.list(0, "").unwrap();
+    drained(&s);
+    let after = known();
+    assert!(after > before);
+
+    ahead();
+    disk.file("a/z", 100_000);
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    assert!(known() > after);
+}
+
+#[test]
 fn a_cache_that_cannot_be_saved_says_so() {
     let (disk, home) = (TempDir::new(), TempDir::new());
     disk.file("a/x", 5000);
