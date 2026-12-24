@@ -128,7 +128,12 @@ Wi-Fi network, it starts listening there in a moment. At startup it prints every
 Whoever is on this computer, your private network or your tailnet and can open the dashboard can also change its
 settings, including who can open it. If you share the network with people who should only look, set
 `KANSHI_SETTINGS=local` (only this computer) or `off` (nobody). Requests from public addresses and through a reverse
-proxy are always refused, unless you set `KANSHI_SETTINGS=all`, which is only for a proxy that asks for a login.
+proxy are refused, unless you set `KANSHI_SETTINGS=all`, which is only for a proxy that asks for a login.
+
+> Kanshi knows a reverse proxy by what it adds to a request, such as `X-Forwarded-For` or `Via`, or by it speaking
+> HTTP/1.0, as nginx did by default for years. One on this machine that does neither looks the same as somebody sitting
+> at it. Have it add `X-Forwarded-For` (`proxy_set_header X-Forwarded-For $remote_addr;` in nginx), or set
+> `KANSHI_SETTINGS=off`.
 
 ## Settings
 

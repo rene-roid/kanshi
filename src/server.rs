@@ -231,8 +231,9 @@ const LOCAL_SUFFIXES: [&str; 6] = ["", ".local", ".lan", ".home", ".home.arpa", 
 
 /// What proxies add to the requests they pass on. The address one comes from
 /// is then the proxy's, and says nothing about who asked.
-const PROXY_HEADERS: [&str; 7] = [
+const PROXY_HEADERS: [&str; 8] = [
     "x-forwarded-for",
+    "x-forwarded-proto",
     "x-forwarded-host",
     "forwarded",
     "x-real-ip",
@@ -279,7 +280,9 @@ impl Server {
     /// Whether whoever sent this may change settings, or why not.
     fn may_change(&self, req: &Request, host: Host) -> Result<(), &'static str> {
         let peer = req.peer.map(|p| p.to_canonical());
-        let direct = host == Host::Own && PROXY_HEADERS.iter().all(|h| req.header(h).is_empty());
+        // Not every proxy adds a header. nginx does not unless told to, but for
+        // years it spoke HTTP/1.0, which no browser has in decades.
+        let direct = host == Host::Own && !req.http_1_0 && PROXY_HEADERS.iter().all(|h| req.header(h).is_empty());
         let here = peer.is_some_and(|p| p.is_loopback());
         match self.cfg.editors {
             Editors::All => Ok(()),
@@ -736,6 +739,16 @@ mod tests {
             assert_eq!(ask("127.0.0.1", &with((proxied, "1.2.3.4"))), 403, "{proxied}");
         }
         assert_eq!(ask("127.0.0.1", &[("Host", "dash.example.com"), direct[1]]), 403);
+
+        // nginx, the way it comes: it says nothing of whom it asks for, other
+        // than by the version it speaks.
+        let mut conn = TcpStream::connect(("127.0.0.1", b.port)).unwrap();
+        let post = "POST /api/settings HTTP/1.0\r\nHost: 127.0.0.1:8100\r\nConnection: close\r\nX-Kanshi: 1\r\n\
+                    Content-Length: 18\r\n\r\n{\"storage_cpu\":34}";
+        conn.write_all(post.as_bytes()).unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 403 ") && answer.contains("proxy"), "{answer}");
     }
 
     #[test]

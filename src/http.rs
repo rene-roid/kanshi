@@ -33,6 +33,7 @@ pub struct Request {
     query: String,
     headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    pub http_1_0: bool,
     /// Who is asking, and the address of this machine they connected to.
     pub peer: Option<IpAddr>,
     pub local: Option<IpAddr>,
@@ -66,6 +67,7 @@ impl Request {
             query: query.into(),
             headers: headers.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
             body: body.into(),
+            http_1_0: false,
             peer: Some(crate::access::LOOP4),
             local: Some(crate::access::LOOP4),
         }
@@ -232,6 +234,7 @@ fn read_request(conn: &mut TcpStream, buf: &mut Vec<u8>, wait: Duration) -> io::
                         method: parsed.method.unwrap_or("").to_string(),
                         path: decode(&path.replace('+', "%2B")),
                         query: query.to_string(),
+                        http_1_0: parsed.version == Some(0),
                         ..Request::default()
                     };
                     for h in parsed.headers.iter() {

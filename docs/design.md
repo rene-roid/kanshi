@@ -214,8 +214,9 @@ What a request has to pass:
   `KANSHI_ALLOWED_HOSTS`.
 - It comes from kanshi's own page: same origin, and a header no form on another site can send. The page itself refuses to
   change anything from inside a frame.
-- It does not come through a proxy, since that hides who is asking. `KANSHI_SETTINGS=all` allows it, for a proxy that has
-  a login of its own.
+- It does not come through a proxy, since that hides who is asking. A proxy shows by the headers it adds, or by speaking
+  HTTP/1.0, which browsers do not. One that shows by neither cannot be told apart, so the README asks for a header.
+  `KANSHI_SETTINGS=all` allows proxies, for one that has a login of its own.
 
 Changing the access mode so that the page would lose its own connection asks first. What is saved goes to `dashboard.env`,
 next to `kanshi.env`, and wins over the environment: the Compose file sets every variable, so the other way round nothing
