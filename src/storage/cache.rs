@@ -15,6 +15,7 @@ use super::dir::{SEPARATOR, name_key};
 use super::walk::Node;
 use super::{below, join};
 use crate::config::replace_file;
+use crate::vitals::unix_time;
 
 /// Changed whenever the file changes shape. An older one is dropped and built
 /// up again.
@@ -113,6 +114,8 @@ impl Cache {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let now = unix_time() as i64;
+        data.opened.retain(|_, at| lately(*at, now));
         replace_file(path, &encode(data))?;
         self.dirty = false;
         Ok(())
@@ -201,13 +204,10 @@ impl Cache {
     /// again, most recently listed first, and when the next one will be.
     pub fn due(&mut self, now: i64, interval: Duration) -> (Vec<String>, Option<i64>) {
         let data = self.data();
-        let known = data.opened.len();
-        data.opened.retain(|_, at| now - *at < OPENED_FOR);
-        let forgot = data.opened.len() != known;
-        let mut lately: Vec<_> = data.opened.iter().collect();
-        lately.sort_by_key(|(_, at)| -**at);
+        let mut opened: Vec<_> = data.opened.iter().filter(|(_, at)| lately(**at, now)).collect();
+        opened.sort_by_key(|(_, at)| -**at);
         let (mut due, mut next) = (Vec::new(), None);
-        for (dir, _) in lately {
+        for (dir, _) in opened {
             for (name, s) in children(&data.folders, dir) {
                 let at = s.at + refresh_after(s.dirs, interval);
                 if at <= now || s.at > now {
@@ -217,9 +217,14 @@ impl Cache {
                 }
             }
         }
-        self.dirty |= forgot;
         (due, next)
     }
+}
+
+/// Whether a folder listed at `at` is still worth keeping fresh, and so worth
+/// remembering.
+fn lately(at: i64, now: i64) -> bool {
+    now - at < OPENED_FOR
 }
 
 /// How old a size may get before it is measured again with nobody looking. A
@@ -343,11 +348,13 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("sub/cache");
         let mut c = Cache::open(path.clone()).unwrap();
+        let now = unix_time() as i64;
         let s = Sized { size: 1 << 40, unreadable: 3, dirs: 9, at: 1_800_000_000, prev: Some((7, 1_700_000_000)) };
         c.put(&key("home/año"), s);
         c.put(&key("home/añadido"), Sized { prev: None, ..s });
         c.put(&key(""), Sized::default());
-        c.opened(&key("home"), 1_800_000_000);
+        c.opened(&key("home"), now - 13 * 86_400);
+        c.opened(&key("srv"), now - 14 * 86_400);
         c.rest();
         assert!(c.data.is_some(), "not before it is saved");
         c.save().unwrap();
@@ -356,7 +363,7 @@ mod tests {
         for mut c in [c, Cache::open(path.clone()).unwrap()] {
             assert_eq!(c.get(&key("home/año")), Some(s));
             assert_eq!(c.get(&key("home/añadido")), Some(Sized { prev: None, ..s }));
-            assert_eq!(c.data().opened.get(&key("home")), Some(&1_800_000_000));
+            assert_eq!(c.data().opened, BTreeMap::from([(key("home"), now - 13 * 86_400)]), "the other is forgotten");
             assert_eq!(c.children(&key("home")).len(), 2);
         }
 
@@ -458,6 +465,5 @@ mod tests {
         let (due, next) = c.due(now, six);
         assert_eq!(due, [key("b/ahead"), key("b/x"), key("a/old")]);
         assert_eq!(next, Some(now + HOUR), "the huge one, a day after it was last measured");
-        assert!(c.dirty && !c.data().opened.contains_key(&key("c")));
     }
 }
