@@ -113,9 +113,13 @@ pub struct Walk<'a> {
 
 impl Walk<'_> {
     /// Sizes the folder at `path`, which must have no links in it. With `full`
-    /// nothing is taken from the last walk.
+    /// nothing is taken from the last walk, nor will be by the next one of a
+    /// folder it is in: this may have found what that could not see.
     pub fn run(&mut self, path: &Path, full: bool) -> Result<Vec<Node>, Failure> {
         let (nodes, doubtful) = self.pass(path, full)?;
+        if let (true, Some(store)) = (full, self.index.as_deref_mut()) {
+            store.forget_above(&roots::key(&path.to_string_lossy()));
+        }
         if !doubtful {
             return Ok(nodes);
         }

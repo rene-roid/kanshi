@@ -347,6 +347,10 @@ mod index_walks {
 
         /// Walks and returns the result and how many things were looked at.
         fn walk_with(&mut self, full: bool, keep: bool) -> (Vec<Node>, u32) {
+            self.walk_in("", full, keep)
+        }
+
+        fn walk_in(&mut self, rel: &str, full: bool, keep: bool) -> (Vec<Node>, u32) {
             // The kernel stamps changes with a clock that ticks every few
             // milliseconds, and nothing here may fall in the same tick.
             thread::sleep(Duration::from_millis(15));
@@ -362,7 +366,7 @@ mod index_walks {
                 index: keep.then_some(&mut self.store),
                 warn: &|e| panic!("{e}"),
             };
-            let Ok(nodes) = w.run(self.disk.path(), full) else { panic!("the walk failed") };
+            let Ok(nodes) = w.run(&self.disk.path().join(rel), full) else { panic!("the walk failed") };
             let taken = w.pace.taken;
             assert_eq!(progress.load(Relaxed), nodes[0].size);
             thread::sleep(Duration::from_millis(15));
@@ -502,6 +506,24 @@ mod index_walks {
             over.push(b.walk().0[0].size - before);
         }
         assert!(over[0] > 0 && over.iter().all(|n| *n < before / 200), "{over:?}");
+    }
+
+    /// Written to in place, an old file is only noticed by a full walk.
+    #[test]
+    fn what_a_full_walk_finds_is_not_lost_on_the_folders_above() {
+        let mut b = Bench::new();
+        b.fill(600, 1);
+        b.old_file("d1/deep/er/old", 5000);
+        let before = b.walk().0[0].size;
+        let mut old = OpenOptions::new().append(true).open(b.at("d1/deep/er/old")).unwrap();
+        old.write_all(&[7; 90_000]).unwrap();
+        drop(old);
+        b.age("d1/deep/er/old");
+        assert_eq!(b.walk().0[0].size, before);
+        b.walk_in("d1/deep", true, true);
+        let after = b.walk().0;
+        assert!(after[0].size > before);
+        assert_eq!(after, b.truth());
     }
 
     #[test]

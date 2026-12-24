@@ -392,6 +392,15 @@ impl Store {
         let _ = fs::remove_file(self.path(key));
     }
 
+    /// The same for every folder a folder is in.
+    pub fn forget_above(&self, key: &str) {
+        let mut above = super::parent(key);
+        while let Some(k) = above {
+            self.forget(k);
+            above = super::parent(k);
+        }
+    }
+
     fn list(&self) -> Vec<(PathBuf, Option<Head>)> {
         let files = fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path());
         files.map(|p| (p.clone(), Stream::open(&p).map(|s| s.head))).collect()
