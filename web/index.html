@@ -33,6 +33,7 @@
         <button class="chip" data-range="21600" type="button" aria-pressed="false">6h</button>
         <button class="chip" data-range="86400" type="button" aria-pressed="false">24h</button>
         <button class="chip" data-range="604800" type="button" aria-pressed="false">7d</button>
+        <button class="chip" data-range="2592000" type="button" aria-pressed="false">30d</button>
       </div>
     </div>
     <ul class="legend tl-legend">
@@ -149,50 +150,54 @@
   <footer class="foot muted small">
     <span id="foot-meta">—</span>
     <span class="foot-actions">
-      <button id="hist-open" class="btn btn-quiet" type="button" aria-haspopup="dialog">History</button>
-      <button id="access-open" class="btn btn-quiet" type="button" aria-haspopup="dialog">Network</button>
+      <button id="set-open" class="btn btn-quiet" type="button" aria-haspopup="dialog">Settings</button>
       <button id="theme" class="btn btn-quiet" type="button" aria-label="Toggle colour theme">Theme</button>
     </span>
   </footer>
   <p id="access-line" class="access-line muted small" aria-live="polite"></p>
 </main>
 
-<dialog id="access-dlg" class="dlg" aria-labelledby="access-h">
-  <form method="dialog" id="access-form">
-    <h2 id="access-h">Who can open this dashboard</h2>
-    <p class="muted small">This computer can always open it, at localhost.</p>
-    <fieldset id="access-opts">
-      <legend class="visually-hidden">Also allow</legend>
+<dialog id="set-dlg" class="dlg" aria-labelledby="set-h">
+  <form method="dialog" id="set-form">
+    <h2 id="set-h">Settings</h2>
+    <p id="set-reason" class="muted small"></p>
+
+    <fieldset id="set-access">
+      <legend>Who can open this dashboard</legend>
+      <p id="access-reason" class="muted small"></p>
       <label><input type="checkbox" name="lan"><span><b>Local network</b><span class="muted small">Phones and computers on the same Wi-Fi or wired network.</span></span></label>
       <label><input type="checkbox" name="tailscale"><span><b>Tailscale</b><span class="muted small">Your devices on your tailnet, from anywhere.</span></span></label>
       <label><input type="checkbox" name="all"><span><b>Every network</b><span class="muted small">⚠ Every interface, public ones included. Kanshi has no login, so only use this behind a firewall or a proxy that asks for one.</span></span></label>
+      <p id="access-extra" class="muted small" hidden></p>
+      <ul id="access-links" class="links" aria-label="Open it at"></ul>
     </fieldset>
-    <p id="access-extra" class="muted small" hidden></p>
-    <ul id="access-links" class="links" aria-label="Open it at"></ul>
-    <p id="access-reason" class="muted small"></p>
-    <p id="access-err" class="err small" role="alert"></p>
-    <div class="dlg-actions">
-      <button class="btn btn-quiet" value="close" type="submit">Close</button>
-      <button id="access-save" class="btn btn-primary" type="button">Save</button>
-    </div>
-  </form>
-</dialog>
 
-<dialog id="hist-dlg" class="dlg" aria-labelledby="hist-h">
-  <form method="dialog">
-    <h2 id="hist-h">Keep a history</h2>
-    <p class="muted small">Record CPU, memory and containers, so the page can scroll back to what happened while nobody was looking.</p>
-    <fieldset id="hist-opts">
-      <legend class="visually-hidden">History</legend>
-      <label><input type="checkbox" id="hist-on"><span><b>Keep history</b><span class="muted small" id="hist-cost"></span></span></label>
-      <label class="dlg-row" for="hist-days">Keep the last <select id="hist-days"></select></label>
+    <fieldset id="set-history">
+      <legend>History</legend>
+      <label><input type="checkbox" id="set-hist-on"><span><b>Keep a history</b><span class="muted small">A reading every half a minute or so, day and night, to scroll back to what happened while nobody was looking. Turning it off keeps what there is.</span></span></label>
+      <label class="dlg-row" for="set-hist-days">Keep the last <select id="set-hist-days"></select></label>
     </fieldset>
-    <p class="muted small">Turning it off stops recording and keeps what was already recorded.</p>
-    <p id="hist-reason" class="muted small"></p>
-    <p id="hist-err" class="err small" role="alert"></p>
+
+    <fieldset id="set-storage">
+      <legend>Storage map</legend>
+      <label><input type="checkbox" id="set-refresh"><span><b>Measure ahead</b><span class="muted small">Keep the folders you open measured while nobody is looking, so they are there at once. It is done very slowly, and only while the disk is quiet.</span></span></label>
+      <label class="dlg-line" for="set-cpu"><span>Processor for measuring, at most</span><select id="set-cpu"></select></label>
+      <label class="dlg-area" for="set-exclude"><span>Folders to leave out, one per line</span>
+        <textarea id="set-exclude" rows="2" spellcheck="false" autocomplete="off" placeholder="/var/lib/docker"></textarea></label>
+    </fieldset>
+
+    <fieldset id="set-live">
+      <legend>Live view</legend>
+      <label class="dlg-line" for="set-poll"><span>Update every</span><select id="set-poll"></select></label>
+    </fieldset>
+
     <div class="dlg-actions">
+      <span class="dlg-said">
+        <span id="set-err" class="err small" role="alert"></span>
+        <span id="set-note" class="muted small" role="status"></span>
+      </span>
       <button class="btn btn-quiet" value="close" type="submit">Close</button>
-      <button id="hist-save" class="btn btn-primary" type="button">Save</button>
+      <button id="set-save" class="btn btn-primary" type="button">Save</button>
     </div>
   </form>
 </dialog>

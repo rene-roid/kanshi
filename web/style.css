@@ -319,26 +319,43 @@ tr.is-stopped { opacity: .55; }
 .access-line { margin: -8px 4px 0; overflow-wrap: anywhere; }
 .access-line:empty { display: none; }
 
-/* ── Network dialog ──────────────────────────────────────────────────────── */
+/* ── Settings dialog ──────────────────────────────────────────────────────── */
 .dlg {
-  width: min(430px, calc(100vw - 24px)); padding: 18px;
+  width: min(430px, calc(100vw - 24px)); padding: 18px 18px 0;
   border: 1px solid var(--border); border-radius: 14px;
   background: var(--surface-1); color: var(--text-primary);
 }
 .dlg::backdrop { background: rgba(0, 0, 0, .4); }
 .dlg h2 { margin: 0 0 4px; font-size: 15px; font-weight: 620; }
 .dlg p { margin: 6px 0; }
-.dlg fieldset { border: 0; padding: 0; margin: 14px 0 10px; display: grid; gap: 12px; }
+.dlg p:empty { display: none; }
+.dlg fieldset { border: 0; border-top: 1px solid var(--gridline); padding: 12px 0 0; margin: 14px 0 0; display: grid; gap: 12px; min-width: 0; }
+.dlg fieldset p { margin: 0; }
+/* Floated, a legend is laid out like anything else instead of on the border. */
+.dlg legend { float: left; width: 100%; padding: 0; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
 .dlg fieldset[disabled] { opacity: .6; }
 .dlg label { display: flex; gap: 10px; align-items: flex-start; font-size: 13px; cursor: pointer; }
 .dlg label > span { display: grid; gap: 1px; }
 .dlg label b { font-weight: 600; }
 .dlg input[type="checkbox"] { margin: 2px 0 0; width: 16px; height: 16px; flex: none; accent-color: var(--series-1); }
-.dlg .links { list-style: none; margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid var(--gridline); display: grid; gap: 4px; font-size: 12px; }
+.dlg .links { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 12px; }
 .dlg .links:empty { display: none; }
 .dlg .links a { color: var(--accent); overflow-wrap: anywhere; }
 .dlg .links .k { display: inline-block; min-width: 96px; margin-right: 8px; color: var(--text-muted); }
-.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+/* A question on the left and its answer on the right. */
+.dlg .dlg-line { align-items: center; justify-content: space-between; }
+.dlg .dlg-area { flex-direction: column; gap: 6px; }
+.dlg textarea {
+  width: 100%; box-sizing: border-box; resize: vertical; min-height: 3.6em; padding: 7px 9px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  border: 1px solid var(--border); border-radius: 8px; background: var(--surface-1); color: var(--text-primary);
+}
+/* In reach however far down the settings go. */
+.dlg-actions {
+  position: sticky; bottom: 0; display: flex; align-items: center; gap: 8px;
+  margin: 14px -18px 0; padding: 12px 18px; background: var(--surface-1); border-top: 1px solid var(--gridline);
+}
+.dlg-said { flex: 1; overflow-wrap: anywhere; }
 /* A setting that belongs to the checkbox above it, indented to its text. */
 .dlg .dlg-row { align-items: center; gap: 8px; padding-left: 26px; color: var(--text-secondary); cursor: default; }
 .dlg select {
