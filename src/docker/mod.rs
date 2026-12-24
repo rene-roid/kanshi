@@ -214,6 +214,13 @@ struct Session {
     listed_at: Instant,
 }
 
+/// What there is on this machine to be used.
+#[derive(Clone, Copy, Default)]
+pub struct Machine {
+    pub cores: usize,
+    pub memory: u64,
+}
+
 pub struct Client {
     host: String,
     host_root: String,
@@ -243,16 +250,15 @@ impl Client {
         self.session = None;
     }
 
-    /// `memory` is what the machine has, which is every container's limit
-    /// unless it has one of its own.
-    pub fn sample(&mut self, memory: u64) -> Report {
+    /// `machine` is every container's limit unless it has one of its own.
+    pub fn sample(&mut self, machine: Machine) -> Report {
         if let Some((until, report)) = &self.held {
             if Instant::now() < *until {
                 return report.clone();
             }
             self.held = None;
         }
-        match self.try_sample(memory) {
+        match self.try_sample(machine) {
             Ok(report) => report,
             Err(e) => {
                 self.session = None;
@@ -287,7 +293,7 @@ impl Client {
         }
     }
 
-    fn try_sample(&mut self, memory: u64) -> Result<Report, Error> {
+    fn try_sample(&mut self, machine: Machine) -> Result<Report, Error> {
         let address = self.address.clone().map_err(Error::Absent)?;
         // A daemon that restarted since the last reading ends the event
         // stream; everything is asked for anew at once.
@@ -306,7 +312,7 @@ impl Client {
         };
         s.look_at_changed(&self.host_root)?;
         let used = s.usage(&address, self.parallel);
-        Ok(s.report(used, memory))
+        Ok(s.report(used, machine))
     }
 }
 
@@ -436,15 +442,14 @@ impl Session {
         out
     }
 
-    fn report(&mut self, mut used: Used, memory: u64) -> Report {
+    fn report(&mut self, mut used: Used, machine: Machine) -> Report {
         let now = crate::vitals::unix_time() as i64;
-        let cores = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         let mut out: Vec<Container> = Vec::with_capacity(self.containers.len());
         for (id, c) in &mut self.containers {
             let mut row = c.row.clone();
             row.status = c.details.state.status(now);
             if row.state == "running" {
-                c.measure(&mut row, used.remove(id).flatten(), memory, cores);
+                c.measure(&mut row, used.remove(id).flatten(), machine);
             } else {
                 c.last = None;
             }
@@ -498,7 +503,7 @@ impl Entry {
     /// Fills in the figures. Rates cover the time since the last reading; the
     /// first one of a container, and the first after it restarted and its
     /// counters with it, have nothing to compare against and read zero.
-    fn measure(&mut self, row: &mut Container, used: Option<(Instant, Usage)>, memory: u64, cores: f64) {
+    fn measure(&mut self, row: &mut Container, used: Option<(Instant, Usage)>, machine: Machine) {
         let Some((at, u)) = used else {
             row.no_stats = true;
             self.last = None;
@@ -511,12 +516,12 @@ impl Entry {
             Some(now?.saturating_sub(then) as f64 / dt)
         };
         let cpu = grown(u.cpu_ns, |u| u.cpu_ns).unwrap_or(0.0) / 1e9;
-        row.cpu = round2(cpu.min(cores) * 100.0);
+        row.cpu = round2(cpu.min(u.cores.map_or(machine.cores, |c| c as usize) as f64) * 100.0);
         row.mem_used = u.memory;
-        row.mem_limit = match self.details.host_config.memory {
-            0 => memory,
-            limit => limit.min(memory),
-        };
+        row.mem_limit = u.limit.unwrap_or(match self.details.host_config.memory {
+            0 => machine.memory,
+            limit => limit.min(machine.memory),
+        });
         if row.mem_limit > 0 {
             row.mem_percent = round2(u.memory as f64 / row.mem_limit as f64 * 100.0);
         }

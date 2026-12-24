@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::config::Settings;
-use crate::docker::{self, Report};
+use crate::docker::{self, Machine, Report};
 use crate::history;
 use crate::log;
 use crate::roots::Resolver;
@@ -133,7 +133,7 @@ impl Live {
         let mut taker = Taker {
             docker: docker::Client::new(docker_host, roots.host_root(), parallel),
             vitals: vitals::Reader::new(roots),
-            memory: 0,
+            machine: Machine::default(),
             last: None,
         };
         let mut hub = Hub::default();
@@ -263,14 +263,14 @@ fn encode(f: &Frame) -> Vec<u8> {
 struct Taker {
     vitals: vitals::Reader,
     docker: docker::Client,
-    memory: u64,
+    machine: Machine,
     last: Option<Instant>,
 }
 
 impl Taker {
     fn prepare(&mut self) {
         self.vitals.prime();
-        self.docker.sample(self.memory);
+        self.docker.sample(self.machine);
         self.last = Some(Instant::now());
     }
 
@@ -280,8 +280,10 @@ impl Taker {
             thread::sleep(APART);
         }
         let sample = self.vitals.sample();
-        self.memory = sample.memory.total;
-        let report = self.docker.sample(self.memory);
+        // As the kernel counts them: what this process may use of them is often
+        // limited, and says nothing about the containers.
+        self.machine = Machine { cores: sample.cpu.count, memory: sample.memory.total };
+        let report = self.docker.sample(self.machine);
         self.last = Some(Instant::now());
         (sample, report)
     }

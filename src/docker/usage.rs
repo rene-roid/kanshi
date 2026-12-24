@@ -19,6 +19,10 @@ pub struct Usage {
     pub memory: u64,
     /// Bytes received and sent. None when it has no network of its own.
     pub net: Option<(u64, u64)>,
+    /// What it could use at most, where the daemon was asked: it may be on
+    /// another machine than this, or in a virtual one.
+    pub limit: Option<u64>,
+    pub cores: Option<u32>,
 }
 
 /* ── from the kernel ────────────────────────────────────────────────────── */
@@ -77,7 +81,7 @@ mod kernel {
             let stat = fs::read(self.cgroup.join("memory.stat")).unwrap_or_default();
             let memory = current.saturating_sub(value(&stat, b"inactive_file").unwrap_or(0));
             let net = self.netdev.as_ref().and_then(|p| container_traffic(&fs::read(p).ok()?));
-            Some(Usage { cpu_ns, memory, net })
+            Some(Usage { cpu_ns, memory, net, ..Usage::default() })
         }
     }
 
@@ -135,7 +139,7 @@ mod kernel {
             write("sys/fs/cgroup/user.slice/docker-abc.scope/memory.current", b"5000\n");
             write("sys/fs/cgroup/user.slice/docker-abc.scope/memory.stat", b"anon 1\ninactive_file 2000\n");
             let b = Books::find(root, "abc", 7, true).unwrap();
-            let want = Usage { cpu_ns: Some(1_500_000), memory: 3000, net: Some((101, 202)) };
+            let want = Usage { cpu_ns: Some(1_500_000), memory: 3000, net: Some((101, 202)), ..Usage::default() };
             assert_eq!(b.read(), Some(want));
             let b = Books::find(root, "abc", 7, false).unwrap();
             assert_eq!(b.read().unwrap().net, None);
@@ -164,6 +168,7 @@ pub struct Stats {
 struct CpuStats {
     cpu_usage: CpuUsage,
     system_cpu_usage: Option<u64>,
+    online_cpus: Option<u32>,
 }
 
 #[derive(Deserialize, Default)]
@@ -176,6 +181,7 @@ struct CpuUsage {
 #[serde(default)]
 struct MemoryStats {
     usage: Option<u64>,
+    limit: Option<u64>,
     stats: Option<MemoryDetail>,
 }
 
@@ -204,6 +210,8 @@ impl Stats {
             cpu_ns: self.cpu_stats.cpu_usage.total_usage.filter(|_| known),
             memory: self.memory_stats.usage.unwrap_or(0).saturating_sub(droppable),
             net: nets.map(|n| n.values().fold((0, 0), |(r, t), n| (r + n.rx_bytes, t + n.tx_bytes))),
+            limit: self.memory_stats.limit.filter(|l| *l > 0),
+            cores: self.cpu_stats.online_cpus.filter(|c| *c > 0),
         }
     }
 }
@@ -215,12 +223,13 @@ mod tests {
     #[test]
     fn the_daemons_figures_leave_out_the_page_cache() {
         let usage = |s: &str| serde_json::from_str::<Stats>(s).unwrap().usage();
-        let v2 = r#"{"cpu_stats":{"cpu_usage":{"total_usage":5},"system_cpu_usage":9},
-            "memory_stats":{"usage":100,"stats":{"inactive_file":30,"cache":90}},
+        let v2 = r#"{"cpu_stats":{"cpu_usage":{"total_usage":5},"system_cpu_usage":9,"online_cpus":6},
+            "memory_stats":{"usage":100,"limit":1000,"stats":{"inactive_file":30,"cache":90}},
             "networks":{"eth0":{"rx_bytes":1,"tx_bytes":2},"eth1":{"rx_bytes":10,"tx_bytes":20}}}"#;
-        assert_eq!(usage(v2), Usage { cpu_ns: Some(5), memory: 70, net: Some((11, 22)) });
+        let want = Usage { cpu_ns: Some(5), memory: 70, net: Some((11, 22)), limit: Some(1000), cores: Some(6) };
+        assert_eq!(usage(v2), want);
         let v1 = r#"{"memory_stats":{"usage":100,"stats":{"cache":90}},"networks":{}}"#;
-        assert_eq!(usage(v1), Usage { cpu_ns: None, memory: 10, net: None });
+        assert_eq!(usage(v1), Usage { memory: 10, ..Usage::default() });
         assert_eq!(usage(r#"{"memory_stats":{},"networks":null}"#), Usage::default());
     }
 }

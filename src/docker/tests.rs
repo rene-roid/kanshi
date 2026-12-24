@@ -1,5 +1,26 @@
 use super::*;
 
+const MACHINE: Machine = Machine { cores: 4, memory: 1000 };
+
+#[test]
+fn a_container_is_measured_against_its_machine() {
+    let measure = |used: Usage, before: Usage| {
+        let second = Duration::from_secs(1);
+        let now = Instant::now() + second;
+        let mut e = Entry { last: Some((now - second, before)), ..Entry::default() };
+        let mut row = Container::default();
+        e.measure(&mut row, Some((now, used)), MACHINE);
+        (row.cpu, row.mem_limit, row.mem_percent)
+    };
+    let used = |cpu_ns| Usage { cpu_ns: Some(cpu_ns), memory: 500, ..Usage::default() };
+    // However few of the cores kanshi itself is allowed to use.
+    assert_eq!(measure(used(2_500_000_000), used(0)), (250.0, 1000, 50.0));
+    assert_eq!(measure(used(9_000_000_000), used(0)).0, 400.0);
+    // The daemon may be on another machine, and says what that one has.
+    let there = |cpu_ns| Usage { limit: Some(4000), cores: Some(16), ..used(cpu_ns) };
+    assert_eq!(measure(there(9_000_000_000), there(0)), (900.0, 4000, 12.5));
+}
+
 #[test]
 fn ports_fold_dual_stack_mappings_together() {
     let n: NetworkPart = serde_json::from_str(
@@ -28,12 +49,12 @@ fn ports_fold_dual_stack_mappings_together() {
 fn a_machine_without_docker_is_not_asked_every_reading() {
     let host = if cfg!(windows) { "npipe:////./pipe/kanshi-no-such-pipe" } else { "unix:///nonexistent/docker.sock" };
     let mut c = Client::new(host, "", 4);
-    let r = c.sample(1000);
+    let r = c.sample(MACHINE);
     assert!(r.unavailable && r.error.starts_with("Docker failed: ") && r.containers.is_empty());
     let (until, _) = c.held.as_ref().unwrap();
     assert!(*until > Instant::now() + RETRY_ABSENT / 2);
-    assert!(c.sample(1000).unavailable);
-    assert!(Client::new("ssh://nas", "", 4).sample(1000).unavailable);
+    assert!(c.sample(MACHINE).unavailable);
+    assert!(Client::new("ssh://nas", "", 4).sample(MACHINE).unavailable);
 }
 
 #[cfg(target_os = "linux")]
@@ -180,7 +201,7 @@ mod daemon {
         d.put("ccc", "job", "exited", "");
         let mut c = Client::new(&host, "", 2);
 
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert_eq!(r.error, "");
         assert_eq!((names(&r), r.running, r.total), (vec!["db", "web", "job"], 2, 3));
         let db = &r.containers[0];
@@ -190,10 +211,10 @@ mod daemon {
         assert!(!serde_json::to_string(&r).unwrap().contains("secret"));
 
         thread::sleep(Duration::from_millis(20));
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert!(r.containers[0].cpu > 0.0 && r.containers[1].cpu > 0.0);
         for _ in 0..5 {
-            c.sample(1000);
+            c.sample(MACHINE);
         }
         assert_eq!((d.asked("list"), d.asked("inspect"), d.asked("events")), (1, 3, 1));
 
@@ -204,7 +225,7 @@ mod daemon {
         d.tell("destroy", "ccc");
         d.put("aaa", "web", "exited", "");
         d.tell("die", "aaa");
-        eventually("the events", || names(&c.sample(1000)) == ["db", "new", "web"]);
+        eventually("the events", || names(&c.sample(MACHINE)) == ["db", "new", "web"]);
         assert_eq!((d.asked("list"), d.asked("inspect")), (1, 5), "one look per container, however many events");
         assert_eq!(d.asked("wrong version"), 0);
     }
@@ -215,12 +236,12 @@ mod daemon {
         let (d, host) = Fake::start(&dir);
         d.put("aaa", "web", "running", "");
         let mut c = Client::new(&host, "", 2);
-        assert_eq!(c.sample(1000).total, 1);
+        assert_eq!(c.sample(MACHINE).total, 1);
         d.put("bbb", "db", "running", "");
         for s in d.0.lock().unwrap().conns.drain(..) {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        eventually("the new container", || c.sample(1000).total == 2);
+        eventually("the new container", || c.sample(MACHINE).total == 2);
         assert_eq!(d.asked("list"), 2);
         c.rest();
         assert!(c.session.is_none());
@@ -232,9 +253,9 @@ mod daemon {
         let (d, host) = Fake::start(&dir);
         d.0.lock().unwrap().hang = true;
         let mut c = Client::new(&host, "", 2);
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert_eq!((r.error.as_str(), r.unavailable), ("Docker did not answer in time.", false));
         let start = Instant::now();
-        assert!(!c.sample(1000).error.is_empty() && start.elapsed() < PATIENCE / 2, "nor waited for every reading");
+        assert!(!c.sample(MACHINE).error.is_empty() && start.elapsed() < PATIENCE / 2, "nor waited for every reading");
     }
 }
