@@ -341,6 +341,7 @@ struct Opened {
     partial: bool,
     /// The root itself could not be read.
     locked: bool,
+    dev: u64,
     /// The folders in it that a walk would enter, as the disk has them.
     dirs: Vec<Vec<u8>>,
 }
@@ -358,8 +359,8 @@ impl Scanner {
         let root = self.root_dirs().into_iter().nth(root)?;
         let mut rd = Reader::new();
         let Opened { mut path, mut names, mut partial, .. } =
-            Opened { path: root.real, names: vec![], partial: false, locked: false, dirs: vec![] };
-        let locked = |path| Some(Opened { path, names: vec![], partial: false, locked: true, dirs: vec![] });
+            Opened { path: root.real, names: vec![], partial: false, locked: false, dev: 0, dirs: vec![] };
+        let locked = |path| Some(Opened { path, names: vec![], partial: false, locked: true, dev: 0, dirs: vec![] });
         let Ok(mut dir) = Dir::open(&path) else { return locked(path) };
         let dev = dir.meta().ok()?.dev;
 
@@ -390,7 +391,7 @@ impl Scanner {
                 Ok(true)
             });
             if read.is_ok() {
-                return Some(Opened { path, names, partial, locked: false, dirs });
+                return Some(Opened { path, names, partial, locked: false, dev, dirs });
             }
             // It can be looked up and still refuse to be read.
             let Some(d) = above.pop() else { return locked(path) };
@@ -442,7 +443,7 @@ impl Scanner {
         for raw in &o.dirs {
             let name = String::from_utf8_lossy(raw).into_owned();
             let Some(s) = cached.get(&name_key(&name)) else {
-                jobs.push(self.job(&o.path, raw, Kind::Urgent, false));
+                jobs.push(self.job(&o, raw, Kind::Urgent, false));
                 present.insert(name_key(&name));
                 out.pending += 1;
                 out.dirs.push(DirEntry { name, size: 0, pending: true, prev: Earlier::default() });
@@ -458,7 +459,7 @@ impl Scanner {
             dirs = dirs.saturating_add(s.dirs);
             oldest = Some(oldest.map_or(s.at, |t| t.min(s.at)));
             if !self.interval.is_zero() && now - s.at > self.interval.as_secs() as i64 {
-                jobs.push(self.job(&o.path, raw, Kind::Stale, false));
+                jobs.push(self.job(&o, raw, Kind::Stale, false));
             }
             out.dirs.push(DirEntry { name, size: s.size, pending: false, prev: s.prev.into() });
         }
@@ -496,15 +497,15 @@ impl Scanner {
             let s = cached.get(&name_key(&String::from_utf8_lossy(name)));
             s.is_none_or(|s| s.at <= recent)
         });
-        self.enqueue(due.map(|name| self.job(&o.path, name, Kind::Urgent, true)).collect());
+        self.enqueue(due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect());
         Some(self.status())
     }
 
-    fn job(&self, dir: &Path, name: &[u8], kind: Kind, full: bool) -> (String, Job) {
-        let path = dir.join(os_name(name));
+    fn job(&self, dir: &Opened, name: &[u8], kind: Kind, full: bool) -> (String, Job) {
+        let path = dir.path.join(os_name(name));
         let text = path.to_string_lossy();
         let (key, label) = (roots::key(&text), self.roots.host_path(&text).to_string());
-        (key, Job { path, label, kind, full })
+        (key, Job { path, label, dev: dir.dev, kind, full })
     }
 }
 
@@ -714,7 +715,9 @@ impl Scanner {
         });
         let job = |k: String| {
             let label = self.roots.host_path(&k).to_string();
-            (k.clone(), Job { path: k.into(), label, kind: Kind::Background, full: false })
+            // One that is gone is found out by its walk.
+            let dev = Dir::open(Path::new(&k)).and_then(|d| d.meta()).map_or(0, |m| m.dev);
+            (k.clone(), Job { path: k.into(), label, dev, kind: Kind::Background, full: false })
         };
         wanted.map(job).collect()
     }

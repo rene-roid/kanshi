@@ -3,7 +3,8 @@
 //! One walk covers everything in its folder, so nothing is queued that is in
 //! something already queued or being walked, and queueing a folder drops the
 //! ones in it. Whatever ends up doing the work takes on what was asked of the
-//! folders it stands in for.
+//! folders it stands in for. A disk mounted in there is another matter: a walk
+//! never enters it, so what is on it keeps its own place.
 //!
 //! A folder of twenty thousand folders queues them all in one go, under the
 //! lock every live frame takes, so each costs a few lookups and no more.
@@ -36,6 +37,8 @@ pub struct Job {
     pub path: PathBuf,
     /// The path as the host knows it.
     pub label: String,
+    /// The filesystem it is on.
+    pub dev: u64,
     pub kind: Kind,
     /// Read everything rather than relying on the last walk's index. That is
     /// what a rescan asked for by hand does, being the one way to notice a file
@@ -44,6 +47,11 @@ pub struct Job {
 }
 
 impl Job {
+    /// Whether a walk of this folder does for one in it.
+    fn stands_in_for(&self, inside: &Job) -> bool {
+        self.dev == inside.dev && self.kind.serves(inside.kind)
+    }
+
     fn absorb(&mut self, kind: Kind, full: bool) {
         self.kind = self.kind.max(kind);
         self.full |= full;
@@ -59,9 +67,9 @@ pub struct Current {
 
 impl Current {
     /// Given up on, a walk records nothing, so it covers nothing either.
-    fn covers(&self, key: &str, kind: Kind, full: bool) -> bool {
+    fn covers(&self, key: &str, job: &Job) -> bool {
         // One going by the index cannot start reading everything half-way.
-        self.key == key && !self.cancel.is_set() && self.job.kind.serves(kind) && (self.job.full || !full)
+        self.key == key && !self.cancel.is_set() && self.job.stands_in_for(job) && (self.job.full || !job.full)
     }
 }
 
@@ -119,10 +127,10 @@ impl Queue {
     fn add_one(&mut self, key: String, mut job: Job, mut turn: Turn) {
         let mut above = Some(&key[..]);
         while let Some(k) = above {
-            if let Some(c) = self.current.as_mut().filter(|c| c.covers(k, job.kind, job.full)) {
+            if let Some(c) = self.current.as_mut().filter(|c| c.covers(k, &job)) {
                 return c.job.absorb(job.kind, job.full);
             }
-            if let Some((old, queued)) = self.jobs.get_mut(k).filter(|(_, q)| q.kind.serves(job.kind)) {
+            if let Some((old, queued)) = self.jobs.get_mut(k).filter(|(_, q)| q.stands_in_for(&job)) {
                 queued.absorb(job.kind, job.full);
                 if turn < *old {
                     self.turns.remove(old);
@@ -135,8 +143,9 @@ impl Queue {
         }
         // Nothing covers it. Background ones above it are left to run later.
         let from = join(&key, "");
-        let inside = self.jobs.range(from.clone()..).map(|(k, _)| k).take_while(|k| k.starts_with(&from));
-        let replaced: Vec<String> = inside.cloned().chain([key.clone()]).collect();
+        let inside = self.jobs.range(from.clone()..).take_while(|(k, _)| k.starts_with(&from));
+        let inside = inside.filter(|(_, (_, q))| q.dev == job.dev).map(|(k, _)| k.clone());
+        let replaced: Vec<String> = inside.chain([key.clone()]).collect();
         for (old, q) in replaced.iter().filter_map(|k| self.jobs.remove(k)) {
             self.turns.remove(&old);
             job.absorb(q.kind, q.full);
@@ -247,6 +256,25 @@ mod tests {
         q.current.as_ref().unwrap().cancel.cancel();
         add(&mut q, Urgent, false, &["/a/b/c"]);
         assert_eq!(list(&q), ["/a/b/c u"], "one that was given up on covers nothing");
+    }
+
+    #[test]
+    fn a_walk_does_not_cover_another_disk() {
+        let mut q = Queue::default();
+        let on = |dev, path: &str| (key(path), Job { dev, ..job(Urgent, false) });
+        q.add([on(1, "/mnt"), on(1, "/usr")]);
+        q.add([on(2, "/mnt/data/a"), on(2, "/mnt/data/b")]);
+        assert_eq!(list(&q), ["/mnt/data/a u", "/mnt/data/b u", "/mnt u", "/usr u"]);
+        q.add([on(2, "/mnt/data/a/x"), on(1, "/mnt/other")]);
+        assert_eq!(list(&q), ["/mnt/data/a u", "/mnt u", "/mnt/data/b u", "/usr u"]);
+        q.next();
+        q.next();
+        assert_eq!(q.current.as_ref().unwrap().key, key("/mnt"));
+        q.add([on(2, "/mnt/data/c")]);
+        assert_eq!(list(&q), ["/mnt/data/c u", "/mnt/data/b u", "/usr u"], "nor does one under way");
+        q.next();
+        q.add([on(1, "/mnt")]);
+        assert_eq!(list(&q), ["/mnt u", "/mnt/data/b u", "/usr u"], "nor does it replace what is on it");
     }
 
     #[test]

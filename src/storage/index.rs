@@ -358,12 +358,12 @@ impl Store {
 
     /// Keeps a finished index, and drops the ones of folders inside: this one
     /// covers them, and the same folders would be recorded once per level
-    /// somebody happened to open.
+    /// somebody happened to open. Not those of a disk mounted in there.
     pub fn keep(&mut self, w: Writer) -> io::Result<()> {
-        let key = w.head.key.clone();
+        let new = w.head.clone();
         if w.finish()? {
             for (path, head) in self.list() {
-                if head.is_some_and(|h| h.key != key && super::below(&key, &h.key)) {
+                if head.is_some_and(|h| h.key != new.key && h.dev == new.dev && super::below(&new.key, &h.key)) {
                     let _ = fs::remove_file(path);
                 }
             }
