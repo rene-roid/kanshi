@@ -121,12 +121,13 @@ impl Reader {
 
     /// Shows every folder and regular file in `dir` to `visit`, files first by
     /// their inode alone. The outer error is a folder that could not be read
-    /// at all, the inner one `visit` calling an end to it.
+    /// at all, the inner one `visit` calling an end to it. False when only a
+    /// part of it could be read.
     pub fn read(
         &mut self,
         dir: &Dir,
         mut visit: impl FnMut(Seen) -> Result<bool, Stop>,
-    ) -> io::Result<Result<(), Stop>> {
+    ) -> io::Result<Result<bool, Stop>> {
         let fd = dir.0.as_raw_fd();
         let mut first = true;
         loop {
@@ -136,7 +137,7 @@ impl Reader {
                 return Err(io::Error::last_os_error());
             }
             if n <= 0 {
-                return Ok(Ok(())); // the end, or a read error part-way
+                return Ok(Ok(n == 0));
             }
             first = false;
             let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), n as usize) };

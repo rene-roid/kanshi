@@ -232,6 +232,30 @@ fn folders_that_cannot_be_entered_are_counted() {
     assert_eq!(settled(&s, "").unreadable, 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_that_reads_only_in_part_says_so() {
+    let disk = TempDir::new();
+    let fill = |n: usize| (0..n).for_each(|i| drop(disk.file(&format!("a/{i}{}", "-".repeat(200)), 1)));
+    let read = |visit: &mut dyn FnMut()| {
+        let dir = Dir::open(&disk.path().join("a")).unwrap();
+        let read = Reader::new().read(&dir, |_| {
+            visit();
+            Ok(true)
+        });
+        read.unwrap().unwrap()
+    };
+    // More than it is told about at once, and then there is no more to tell.
+    fill(1000);
+    assert!(read(&mut || ()));
+    let mut gone = false;
+    assert!(!read(&mut || {
+        if !std::mem::replace(&mut gone, true) {
+            fs::remove_dir_all(disk.path().join("a")).unwrap();
+        }
+    }));
+}
+
 #[test]
 fn folders_opened_lately_are_kept_fresh_for_the_next_visit() {
     let (disk, home) = (TempDir::new(), TempDir::new());

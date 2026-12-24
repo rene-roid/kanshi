@@ -143,7 +143,7 @@ impl Reader {
         &mut self,
         dir: &Dir,
         mut visit: impl FnMut(Seen) -> Result<bool, Stop>,
-    ) -> io::Result<Result<(), Stop>> {
+    ) -> io::Result<Result<bool, Stop>> {
         let mut text = std::mem::take(&mut self.name);
         let r = self.each(dir, |name, meta| {
             text.clear();
@@ -158,7 +158,7 @@ impl Reader {
         &mut self,
         dir: &Dir,
         mut visit: impl FnMut(&[u16], &Meta) -> Result<(), Stop>,
-    ) -> io::Result<Result<(), Stop>> {
+    ) -> io::Result<Result<bool, Stop>> {
         let handle = dir.handle()?;
         let mut first = true;
         loop {
@@ -171,7 +171,7 @@ impl Reader {
                 let e = io::Error::last_os_error();
                 let end = e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32);
                 // Opened, but listing it was refused; or a read error part-way.
-                return if first && !end { Err(e) } else { Ok(Ok(())) };
+                return if first && !end { Err(e) } else { Ok(Ok(end)) };
             }
             first = false;
             let mut at = 0usize;

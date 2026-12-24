@@ -339,12 +339,15 @@ impl Scanner {
 /* ── listing ────────────────────────────────────────────────────────────── */
 
 /// A folder that has just been read.
+#[derive(Default)]
 struct Opened {
     path: PathBuf,
     names: Vec<String>,
     partial: bool,
     /// The root itself could not be read.
     locked: bool,
+    /// Only a part of it could be read.
+    cut_short: bool,
     dev: u64,
     /// The folders in it that a walk would enter, as the disk has them.
     dirs: Vec<Vec<u8>>,
@@ -362,9 +365,8 @@ impl Scanner {
         let excluded = lock(&self.excluded).clone();
         let root = self.root_dirs().into_iter().nth(root)?;
         let mut rd = Reader::new();
-        let Opened { mut path, mut names, mut partial, .. } =
-            Opened { path: root.real, names: vec![], partial: false, locked: false, dev: 0, dirs: vec![] };
-        let locked = |path| Some(Opened { path, names: vec![], partial: false, locked: true, dev: 0, dirs: vec![] });
+        let (mut path, mut names, mut partial) = (root.real, Vec::new(), false);
+        let locked = |path| Some(Opened { path, locked: true, ..Opened::default() });
         let Ok(mut dir) = Dir::open(&path) else { return locked(path) };
         let dev = dir.meta().ok()?.dev;
 
@@ -394,8 +396,9 @@ impl Scanner {
                 }
                 Ok(true)
             });
-            if read.is_ok() {
-                return Some(Opened { path, names, partial, locked: false, dev, dirs });
+            if let Ok(whole) = read {
+                let cut_short = !whole.unwrap_or(false);
+                return Some(Opened { path, names, partial, locked: false, cut_short, dev, dirs });
             }
             // It can be looked up and still refuse to be read.
             let Some(d) = above.pop() else { return locked(path) };
@@ -433,6 +436,7 @@ impl Scanner {
             out.unreadable = 1;
             return Some(out);
         }
+        out.unreadable = u32::from(o.cut_short);
         (out.file_count, out.file_bytes, out.size) = (file_count, file_bytes, file_bytes);
         let files = top.into_sorted_vec().into_iter();
         out.files = files.map(|Reverse((size, Reverse(name)))| FileEntry { name, size }).collect();
@@ -472,7 +476,9 @@ impl Scanner {
 
         let roots = self.root_keys();
         let mut cache = lock(&self.cache);
-        cache.prune(&key, &present, &roots);
+        if !o.cut_short {
+            cache.prune(&key, &present, &roots);
+        }
         cache.opened(&key, now);
         if out.pending == 0 {
             // All there, so the folder's own size is as fresh as its oldest

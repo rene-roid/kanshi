@@ -103,8 +103,8 @@ the disk, whereas ext4 lists them by a hash of their names. On Windows `GetFileI
 sizes together, so no file is opened at all.
 
 **Sizes are space on disk**, so they match `du`, and a file with several names is counted once per walk. Links and mount
-points are never followed, junctions on Windows included. A folder that could not be read is counted, and the card says
-so: a total that is quietly 300 GB short is worse than one that says it is incomplete.
+points are never followed, junctions on Windows included. A folder that could not be read, or not to its end, is counted,
+and the card says so: a total that is quietly 300 GB short is worse than one that says it is incomplete.
 
 **One queue, one thread.** Folders somebody is waiting for go first, then stale ones, then those measured ahead of time.
 A folder inside one that is queued or being walked is left to that walk. Queueing 20,000 folders at once takes tens of

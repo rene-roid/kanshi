@@ -439,15 +439,14 @@ impl Pass {
             }
             Ok(true)
         });
-        match read {
-            Err(_) => return Ok(unreadable),
-            Ok(stopped) => stopped?,
-        }
+        let Ok(whole) = read else { return Ok(unreadable) };
+        let whole = whole?;
         if now.look_again {
             now.hot.clear();
         }
         now.kids.sort_unstable_by_key(|k| k.ino);
-        Ok(Found { size: now.size + linked, dir: Some(dir), unreadable: false })
+        // What could be read of it is counted.
+        Ok(Found { size: now.size + linked, dir: Some(dir), unreadable: !whole })
     }
 }
 
