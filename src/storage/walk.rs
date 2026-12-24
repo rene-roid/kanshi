@@ -83,12 +83,8 @@ const HOT_SIZE: u64 = 64 << 20;
 /// Past this many in one folder, reading it in full costs about the same.
 const HOT_PER_DIR: usize = 32;
 
-/// A walk this small is done over straight away when the index may have led it
-/// astray. A larger one starts from nothing the next time.
-const REDO_DIRS: u32 = 20_000;
-
-/// How much may be counted twice before that is worth it: one part in this
-/// many of the whole, or this many bytes. The tests want it exact.
+/// How much may be counted twice before a walk is done over in full: one part
+/// in this many of the whole, or this many bytes. The tests want it exact.
 const DOUBT: u64 = if cfg!(test) { u64::MAX } else { 200 };
 const DOUBT_BYTES: u64 = 1 << 30;
 
@@ -114,11 +110,11 @@ impl Walk<'_> {
     /// nothing is taken from the last walk.
     pub fn run(&mut self, path: &Path, full: bool) -> Result<Vec<Node>, Failure> {
         let (nodes, doubtful) = self.pass(path, full)?;
-        if doubtful && nodes[0].dirs <= REDO_DIRS {
-            self.progress.store(0, Relaxed);
-            return Ok(self.pass(path, true)?.0);
+        if !doubtful {
+            return Ok(nodes);
         }
-        Ok(nodes)
+        self.progress.store(0, Relaxed);
+        Ok(self.pass(path, true)?.0)
     }
 
     fn pass(&mut self, path: &Path, full: bool) -> Result<(Vec<Node>, bool), Failure> {

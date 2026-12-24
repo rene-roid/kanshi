@@ -434,6 +434,18 @@ mod index_walks {
     }
 
     #[test]
+    fn a_file_that_gains_a_name_in_a_large_tree_is_counted_once() {
+        let mut b = Bench::new();
+        for i in 0..20_500 {
+            fs::create_dir_all(b.at(&format!("d{}/e{i}", i % 20))).unwrap();
+        }
+        b.old_file("d1/e1/large", 3_000_000);
+        let before = b.walk().0[0].size;
+        fs::hard_link(b.at("d1/e1/large"), b.at("d15/large")).unwrap();
+        assert_eq!(b.walk().0[0].size, before);
+    }
+
+    #[test]
     fn a_folder_that_just_changed_is_read_again() {
         let mut b = Bench::new();
         b.racy = Duration::from_secs(3600);
