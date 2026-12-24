@@ -344,14 +344,17 @@ impl Decode for Stream {
 /// cache file.
 pub struct Store {
     dir: PathBuf,
-    tidied: bool,
+    /// When it was last tidied, in unix nanoseconds.
+    tidied: i64,
 }
+
+const TIDY_EVERY: Duration = Duration::from_secs(86_400);
 
 impl Store {
     pub fn new(cache: &Path) -> Store {
         let mut dir = cache.as_os_str().to_os_string();
         dir.push(".idx");
-        Store { dir: dir.into(), tidied: false }
+        Store { dir: dir.into(), tidied: 0 }
     }
 
     /// Named after a hash of the folder: a path can hold anything, and can be
@@ -407,13 +410,14 @@ impl Store {
         files.map(|p| (p.clone(), Stream::open(&p).map(|s| s.head))).collect()
     }
 
-    /// Clears out, once, what no walk will use again: an index that is too old
-    /// or cannot be read, from an earlier version for one, and what a crash
-    /// left half-written.
+    /// Clears out, once a day, what no walk will use again: an index that is
+    /// too old or cannot be read, from an earlier version for one, and what a
+    /// crash left half-written.
     fn tidy(&mut self, now: i64) {
-        if std::mem::replace(&mut self.tidied, true) {
+        if now.abs_diff(self.tidied) < TIDY_EVERY.as_nanos() as u64 {
             return;
         }
+        self.tidied = now;
         for (path, head) in self.list() {
             let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let ours = name.ends_with(".idx") || name.ends_with(".tmp") || name.starts_with("tmp-");
@@ -533,7 +537,7 @@ mod tests {
         fs::write(store.dir.join("tmp-123"), "left by a crash").unwrap();
         fs::write(store.dir.join("0000000000000000.idx"), "KANSHIX2").unwrap();
         fs::write(store.dir.join("notes.txt"), "somebody else's").unwrap();
-        store.tidied = false;
+        store.tidied = 0;
         write(&mut store, a, 600);
         assert!(store.open(inside, 7, NOW).is_none() && store.open(beside, 7, NOW).is_some());
         assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 3);
@@ -542,5 +546,10 @@ mod tests {
         assert!(store.open(a, 7, NOW).is_none(), "not worth one any more");
         drop(store.create(head(beside), NOW));
         assert!(store.open(beside, 7, NOW).is_some(), "a walk given up on changes nothing");
+
+        // A week on neither is of use, though it never stopped running.
+        let later = NOW + 8 * TIDY_EVERY.as_nanos() as i64;
+        drop(store.create(head(a), later));
+        assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 1, "the notes");
     }
 }
