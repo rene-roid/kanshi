@@ -62,29 +62,53 @@ pub struct Cache {
     path: Option<PathBuf>,
     data: Option<Data>,
     dirty: bool,
+    /// The file is there and could not be read, so `data` is only what has
+    /// been learnt since.
+    unread: bool,
 }
 
 impl Cache {
     /// A path that cannot be written to is reported now, not after the first
-    /// walk.
+    /// walk. So is a file that cannot be read, which is left as it is.
     pub fn open(path: PathBuf) -> io::Result<Cache> {
-        let mut c = Cache { path: Some(path), data: None, dirty: false };
-        c.data();
+        let mut c = Cache { path: Some(path), ..Cache::default() };
+        c.load()?;
         c.dirty = true;
         c.save()?;
         Ok(c)
     }
 
+    /// Reads the file back, if it has to be. Only one that is not there, or
+    /// makes no sense, counts as empty.
+    fn load(&mut self) -> io::Result<()> {
+        if self.data.is_some() && !self.unread {
+            return Ok(());
+        }
+        self.unread = true;
+        let raw = match self.path.as_ref().map(fs::read) {
+            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            raw => raw.and_then(Result::ok),
+        };
+        self.unread = false;
+        let mut data = raw.and_then(|raw| decode(&raw)).unwrap_or_default();
+        let since = self.data.take().unwrap_or_default();
+        data.folders.extend(since.folders);
+        data.opened.extend(since.opened);
+        self.data = Some(data);
+        Ok(())
+    }
+
     fn data(&mut self) -> &mut Data {
-        self.data.get_or_insert_with(|| {
-            let raw = self.path.as_ref().and_then(|p| fs::read(p).ok());
-            raw.and_then(|raw| decode(&raw)).unwrap_or_default()
-        })
+        let _ = self.load(); // tried again the next time, and before it is saved
+        self.data.get_or_insert_default()
     }
 
     /// Writes the file if anything has changed. If that fails it stays marked
     /// as changed, so the next one tries again.
     pub fn save(&mut self) -> io::Result<()> {
+        if self.dirty {
+            self.load()?;
+        }
         let (Some(path), Some(data), true) = (&self.path, &mut self.data, self.dirty) else { return Ok(()) };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
@@ -342,6 +366,38 @@ mod tests {
             assert!(keys(&mut Cache::open(path.clone()).unwrap()).is_empty());
         }
         assert!(Cache::open(dir.file("file", 1).join("cache")).is_err());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept() {
+        let dir = TempDir::new();
+        let (path, aside) = (dir.path().join("cache"), dir.path().join("aside"));
+        let mut c = Cache::open(path.clone()).unwrap();
+        c.put(&key("a/x"), Sized { size: 5, ..Sized::default() });
+        c.put(&key("a/y"), Sized { size: 6, ..Sized::default() });
+        c.save().unwrap();
+        c.rest();
+        // A folder in its place cannot be read, whoever asks.
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(c.get(&key("a/x")), None);
+        c.put(&key("a/y"), Sized { size: 7, ..Sized::default() });
+        assert!(c.save().is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        c.save().unwrap();
+        for mut c in [c, Cache::open(path.clone()).unwrap()] {
+            assert_eq!(["a/x", "a/y"].map(|k| c.get(&key(k)).map(|s| s.size)), [Some(5), Some(7)]);
+        }
+
+        // Replacing it would work here, and is not done.
+        #[cfg(unix)]
+        {
+            let circle = dir.path().join("circle");
+            std::os::unix::fs::symlink("circle", &circle).unwrap();
+            assert!(Cache::open(circle.clone()).is_err());
+            assert!(fs::symlink_metadata(&circle).unwrap().is_symlink());
+        }
     }
 
     #[test]
