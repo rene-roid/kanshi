@@ -75,12 +75,14 @@ for it, and every rate in it is the average since the one before.
   minutes at most.
 - **An index** beside each file has 12 bytes per record: the time, the two numbers the timeline draws, and where its
   block starts. A month of it is a megabyte, read when somebody opens the timeline, so no history is kept in memory.
-  Picking a moment unpacks the one block it is in. An index that is missing is made again from the records, which is also
-  how files from versions before 0.6 are read.
+  Picking a moment unpacks the one block it is in. An index that is missing or damaged is made again from the records,
+  which is also how files from versions before 0.6 are read. A power cut hits the end of the last file, so at every start
+  the last block of the last two is compared with what their index says.
 - **Zoomed out** past one point per pixel, each point is the busiest record in its stretch: averaging would sand off the
   spike you went looking for. The stretches are cut at fixed times, so the line does not shimmer as the clock moves.
 - **The clock.** A record dated more than five minutes ahead is refused, and files dated in the future are ignored: a
-  board that boots a year ahead before NTP catches up would otherwise stop history for a year.
+  board that boots a year ahead before NTP catches up would otherwise stop history for a year. For the same reason nothing
+  is deleted in the first hour after a start, when a wrong clock would make all of it look too old.
 - **Turning it off** keeps what there is. Turning it back on picks it up again, minus what has aged out.
 
 The storage map has no history beyond one earlier size for each folder. Folders are measured on demand, not over time.

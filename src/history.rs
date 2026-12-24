@@ -11,24 +11,29 @@
 //! Beside each file is an index with a dozen bytes per record: the time, the
 //! two numbers the timeline draws, and where its block starts. A month of them
 //! is a megabyte, read when somebody opens the timeline, so nothing of the
-//! history is kept in memory. An index that is missing is made again from the
-//! records, which is also how files from before there were any are read.
+//! history is kept in memory. An index that is missing or damaged is made again
+//! from the records, which is also how files from before there were any are
+//! read.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use flate2::Compression;
 use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::ser::{Serialize, Serializer};
 
+use crate::config::replace_file;
 use crate::log;
 
 const DATA: &str = "jsonl.gz";
 const INDEX: &str = "idx";
 const MAGIC: &[u8; 8] = b"KANSHIH1";
 const ENTRY: usize = 12;
+/// How every compressed block starts.
+const BLOCK: &[u8] = &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0];
 
 /// What a crash can cost, in seconds.
 const FLUSH_EVERY: i64 = 300;
@@ -39,6 +44,11 @@ const MAX_PENDING: usize = 4 << 20;
 /// without a battery for its clock can start years off, and since records are
 /// in order one of those would hide every real one after it.
 const MAX_AHEAD: i64 = 300;
+
+/// Nothing is deleted before this long after the start. By then a clock that
+/// started years ahead has been put right, if anything ever does; going by it
+/// before would take all of the history for too old.
+const SETTLED: Duration = Duration::from_secs(3600);
 
 const DAY: i64 = 86_400;
 
@@ -63,6 +73,14 @@ struct Entry {
     block: u32,
 }
 
+/// One file of records, by the times of its first and its last. Two can cover
+/// the same time, after the clock was ahead for a while.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Segment {
+    start: i64,
+    end: i64,
+}
+
 /// A record that is not on disk yet.
 struct Pending {
     point: Point,
@@ -72,15 +90,19 @@ struct Pending {
 pub struct Store {
     dir: PathBuf,
     keep: i64,
-    /// When each file starts, in order. Those dated in the future are left
-    /// alone and not in here.
-    segments: Vec<i64>,
-    /// The last of them is this process's own, to add to.
-    open: bool,
+    /// In the order they start in.
+    segments: Vec<Segment>,
+    /// When the one this process adds to starts.
+    own: Option<i64>,
     pending: Vec<Pending>,
     pending_size: usize,
+    /// The newest record there is. Nothing dated after it is shown, which is
+    /// what keeps records from the future out of the way until it is their
+    /// time.
     last: i64,
     refused: bool,
+    /// When things may be deleted from.
+    settled: Instant,
 }
 
 impl Store {
@@ -93,41 +115,48 @@ impl Store {
         let _ = fs::remove_file(probe);
 
         let names = fs::read_dir(dir)?.flatten().map(|e| e.file_name().to_string_lossy().into_owned());
-        let mut segments: Vec<i64> =
+        let mut starts: Vec<i64> =
             names.filter_map(|n| n.strip_suffix(DATA)?.strip_suffix('.')?.parse().ok()).collect();
-        segments.sort_unstable();
-        let known = segments.partition_point(|s| *s <= now + MAX_AHEAD);
-        if known < segments.len() {
-            let n = segments.len() - known;
-            log!("history: ignoring {n} files dated in the future; was the clock wrong when they were written?");
-            segments.truncate(known);
-        }
+        starts.sort_unstable();
         let mut s = Store {
             dir: dir.to_path_buf(),
-            keep: 0,
-            segments,
-            open: false,
+            keep: keep(days),
+            segments: starts.iter().map(|&start| Segment { start, end: start }).collect(),
+            own: None,
             pending: Vec::new(),
             pending_size: 0,
             last: 0,
             refused: false,
+            settled: Instant::now() + SETTLED,
         };
-        s.set_days(days, now);
-        for start in &s.segments {
-            if !s.path(*start, INDEX).exists()
-                && let Err(e) = s.rebuild_index(*start)
-            {
-                log!("history: {}: {e}", s.path(*start, DATA).display());
-            }
-        }
         let limit = now + MAX_AHEAD;
-        let newest = |start: &i64| s.entries(*start).iter().map(|e| e.point.t).filter(|t| *t <= limit).max();
-        s.last = s.segments.iter().rev().find_map(newest).unwrap_or(0);
+        let known = s.segments.partition_point(|s| s.start <= limit);
+        if known < s.segments.len() {
+            let n = s.segments.len() - known;
+            log!("history: {n} files are dated in the future; was the clock wrong when they were written?");
+        }
+        for i in 0..s.segments.len() {
+            let start = s.segments[i].start;
+            // A crash or a power cut hits the file that was being written, or
+            // at midnight the one before, and may have cost its index the last
+            // of the records, or left in it some that were lost. With the clock
+            // in the past those are the very last ones.
+            let doubtful = i < known && i + 2 >= known || i + 2 >= s.segments.len();
+            let mut end = s.end(start).filter(|_| !doubtful || s.is_whole(start));
+            if end.is_none() {
+                if let Err(e) = s.rebuild_index(start) {
+                    log!("history: {}: {e}", s.path(start, DATA).display());
+                }
+                end = s.end(start);
+            }
+            s.segments[i].end = end.unwrap_or(start);
+        }
+        s.last = s.before(limit).unwrap_or(0);
         Ok(s)
     }
 
     pub fn set_days(&mut self, days: f64, now: i64) {
-        self.keep = (days * DAY as f64) as i64;
+        self.keep = keep(days);
         self.prune(now);
     }
 
@@ -138,9 +167,18 @@ impl Store {
     /// Deletes what is too old. A file goes once the one after it starts before
     /// the cutoff too, so one that has anything left in it is kept whole.
     fn prune(&mut self, now: i64) {
+        if Instant::now() < self.settled {
+            return;
+        }
         let cutoff = now - self.keep;
-        let gone = self.segments.iter().skip(1).take_while(|s| **s <= cutoff).count();
-        for start in self.segments.drain(..gone).collect::<Vec<_>>() {
+        let next = self.segments.iter().skip(1);
+        // The clock may have been ahead for a while: then the next one is from
+        // the middle of this one, or this one ends in the future.
+        let old = |s: &Segment| s.end < cutoff || s.end > now + MAX_AHEAD;
+        let gone = self.segments.iter().zip(next).filter(|(s, next)| next.start <= cutoff && old(s));
+        let gone: Vec<i64> = gone.map(|(s, _)| s.start).collect();
+        self.segments.retain(|s| !gone.contains(&s.start));
+        for start in gone {
             for ext in [DATA, INDEX] {
                 match fs::remove_file(self.path(start, ext)) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => log!("history: {e}"),
@@ -151,7 +189,7 @@ impl Store {
     }
 
     /// Adds a record. One that is not after the last, because the clock was
-    /// set back, is dropped, and so is one from the future.
+    /// set back a little, is dropped, and so is one from the future.
     pub fn add(&mut self, t: i64, clock: i64, cpu: f64, mem: f64, reading: &[u8]) -> io::Result<()> {
         if t > clock + MAX_AHEAD {
             if !self.refused {
@@ -159,6 +197,16 @@ impl Store {
                 log!("history: not recording what is {} s ahead of the clock", t - clock);
             }
             return Ok(());
+        }
+        if t < self.last - MAX_AHEAD {
+            // The clock was ahead, and has been put right. Waiting for it to
+            // get there again could take years.
+            log!("history: the clock was set back {} s", self.last - t);
+            if let Err(e) = self.flush() {
+                log!("history: {e}");
+            }
+            (self.pending, self.pending_size, self.own) = (Vec::new(), 0, None);
+            self.last = self.before(t - 1).unwrap_or(0);
         }
         if t <= self.last {
             return Ok(());
@@ -179,11 +227,6 @@ impl Store {
             return Ok(());
         }
         let result = self.write();
-        if result.is_err() {
-            // What did get written may end anywhere, so nothing is added to
-            // that file again. The next try starts another.
-            self.open = false;
-        }
         if result.is_ok() || self.pending_size > MAX_PENDING {
             self.pending = Vec::new();
             self.pending_size = 0;
@@ -197,20 +240,70 @@ impl Store {
         self.pending.iter().try_for_each(|p| packed.write_all(&p.line))?;
         let packed = packed.finish()?;
 
-        let current = self.segments.last().copied().filter(|s| self.open && s / DAY == first / DAY);
-        let start = current.unwrap_or(first);
-        if current.is_none() {
-            OpenOptions::new().write(true).create_new(true).open(self.path(start, DATA))?;
-            fs::write(self.path(start, INDEX), MAGIC)?;
-            self.segments.push(start);
-            self.open = true;
-            self.prune(first);
+        let own = self.own.filter(|s| s / DAY == first / DAY);
+        let mut start = own.unwrap_or(first);
+        while own.is_none()
+            && let Err(e) = File::create_new(self.path(start, DATA))
+        {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+            start -= 1; // the clock has been here before
         }
-        let mut data = OpenOptions::new().append(true).open(self.path(start, DATA))?;
-        let block = data.seek(SeekFrom::End(0))? as u32;
-        data.write_all(&packed)?;
-        let entries = self.pending.iter().flat_map(|p| encode(&Entry { point: p.point, block }));
-        OpenOptions::new().append(true).open(self.path(start, INDEX))?.write_all(&entries.collect::<Vec<u8>>())
+        let (data, index) = (self.path(start, DATA), self.path(start, INDEX));
+        // A size that cannot be told is not nothing.
+        let size = |p: &Path| own.map_or(Ok(0), |_| fs::metadata(p).map(|m| m.len()));
+        let (block, entries) = match (size(&data), size(&index)) {
+            (Ok(b), Ok(e)) => (b, e),
+            (Err(e), _) | (_, Err(e)) => {
+                self.own = None; // the next try starts another file
+                return Err(e);
+            }
+        };
+        let append = |to: &Path, what: &[u8]| match own {
+            Some(_) => OpenOptions::new().append(true).open(to)?.write_all(what),
+            None => fs::write(to, what),
+        };
+        let mut lines = if own.is_none() { MAGIC.to_vec() } else { Vec::new() };
+        lines.extend(self.pending.iter().flat_map(|p| encode(&Entry { point: p.point, block: block as u32 })));
+        if let Err(e) = append(&data, &packed).and_then(|()| append(&index, &lines)) {
+            // Half a block or half an index must not stay, on a disk that is
+            // full least of all: the same records are written again later.
+            let undo = |p: &Path, size: u64| match own {
+                Some(_) => OpenOptions::new().write(true).open(p)?.set_len(size),
+                None => fs::remove_file(p),
+            };
+            if undo(&data, block).and(undo(&index, entries)).is_err() {
+                self.own = None; // the next try starts another file
+            }
+            return Err(e);
+        }
+        let end = self.pending.last().map_or(first, |p| p.point.t);
+        let at = self.segments.partition_point(|s| s.start < start);
+        if own.is_some() {
+            self.segments[at].end = end;
+        } else {
+            self.segments.insert(at, Segment { start, end });
+            self.own = Some(start);
+        }
+        self.prune(end);
+        Ok(())
+    }
+
+    /// The time of the last record in a file's index, or None when the index
+    /// is no good.
+    fn end(&self, start: i64) -> Option<i64> {
+        let mut f = File::open(self.path(start, INDEX)).ok()?;
+        let mut magic = [0; MAGIC.len()];
+        f.read_exact(&mut magic).ok()?;
+        let size = f.metadata().ok()?.len() - MAGIC.len() as u64;
+        if magic != *MAGIC || !size.is_multiple_of(ENTRY as u64) {
+            return None;
+        }
+        let mut last = [0; ENTRY];
+        f.seek(SeekFrom::End(-(ENTRY as i64))).ok()?;
+        f.read_exact(&mut last).ok()?;
+        Some(decode(&last).point.t).filter(|t| *t >= start)
     }
 
     /// Reads one file's index. Whatever is wrong with it, what can be read is.
@@ -229,42 +322,36 @@ impl Store {
             .collect()
     }
 
+    /// Whether an index has the last of the records in its file and none that
+    /// are not. That takes reading its last block and no more.
+    fn is_whole(&self, start: i64) -> bool {
+        let raw = fs::read(self.path(start, INDEX)).unwrap_or_default();
+        let last = raw.last_chunk().map(|e| decode(e).block);
+        let tail = last.and_then(|block| {
+            let mut f = File::open(self.path(start, DATA)).ok()?;
+            f.seek(SeekFrom::Start(block.into())).ok()?;
+            let mut left = Vec::new();
+            f.read_to_end(&mut left).ok()?;
+            Some(index_of(&left, block))
+        });
+        tail.is_some_and(|t| !t.is_empty() && raw.ends_with(&t))
+    }
+
     fn rebuild_index(&self, start: i64) -> io::Result<()> {
-        let raw = fs::read(self.path(start, DATA))?;
         let mut out = MAGIC.to_vec();
-        let mut rest = &raw[..];
-        while !rest.is_empty() {
-            let block = (raw.len() - rest.len()) as u32;
-            let mut unpacked = BufReader::new(GzDecoder::new(rest));
-            let mut line = Vec::new();
-            while let Ok(1..) = unpacked.read_until(b'\n', &mut line) {
-                if let Some((point, _)) = parse(&line) {
-                    out.extend(encode(&Entry { point, block }));
-                }
-                line.clear();
-            }
-            let mut left = unpacked.into_inner();
-            // A crash cuts it short, and then there is nothing after it.
-            if left.read(&mut [0]).is_err() {
-                break;
-            }
-            rest = left.into_inner();
-        }
-        fs::write(self.path(start, INDEX), out)
+        out.extend(index_of(&fs::read(self.path(start, DATA))?, 0));
+        replace_file(&self.path(start, INDEX), &out)
     }
 
     /// The files that may have a record in [from, to], in order.
     fn between(&self, from: i64, to: i64) -> impl Iterator<Item = i64> {
-        let lo = self.segments.partition_point(|s| *s <= from).saturating_sub(1);
-        let hi = self.segments.partition_point(|s| *s <= to);
-        self.segments[lo..hi.max(lo)].iter().copied()
+        self.segments.iter().filter(move |s| s.start <= to && s.end >= from).map(|s| s.start)
     }
 
     /// The first and the last record there are.
     pub fn span(&self) -> Option<(i64, i64)> {
-        let first = self.segments.iter().find_map(|s| Some(self.entries(*s).first()?.point.t));
-        let first = first.or(self.pending.first().map(|p| p.point.t))?;
-        Some((first.max(self.last - self.keep), self.last))
+        let first = self.after(self.last - self.keep)?;
+        Some((first, self.last))
     }
 
     /// The records in [from, to]. Of more than `n` the range is cut into that
@@ -275,10 +362,13 @@ impl Store {
         if from > to || n == 0 {
             return Vec::new();
         }
-        let from = from.max(self.last - self.keep);
-        let stored = self.between(from, to).flat_map(|s| self.entries(s)).map(|e| e.point);
+        let (from, to_there) = (from.max(self.last - self.keep), to.min(self.last));
+        let stored = self.between(from, to_there).flat_map(|s| self.entries(s)).map(|e| e.point);
         let all = stored.chain(self.pending.iter().map(|p| p.point));
-        let mut points: Vec<Point> = all.filter(|p| p.t >= from && p.t <= to.min(self.last)).collect();
+        let mut points: Vec<Point> = all.filter(|p| p.t >= from && p.t <= to_there).collect();
+        // Where two files cover the same time.
+        points.sort_by_key(|p| p.t);
+        points.dedup_by_key(|p| p.t);
         if points.len() <= n {
             return points;
         }
@@ -304,21 +394,10 @@ impl Store {
     /// Finds a record and reads it back: the one nearest to `t`, or the last
     /// before it (-1) or the first after it (1).
     pub fn at(&self, t: i64, dir: i32) -> Option<(i64, Vec<u8>)> {
-        let before = |limit: i64| {
-            let pending = self.pending.iter().rev().map(|p| p.point.t).find(|x| *x <= limit);
-            let mut older = self.segments.iter().rev().filter(|s| **s <= limit);
-            pending.or_else(|| older.find_map(|s| self.newest(*s, limit)))
-        };
-        let after = |limit: i64| {
-            let stored = self
-                .between(limit, self.last)
-                .find_map(|s| self.entries(s).iter().map(|e| e.point.t).find(|x| *x >= limit && *x <= self.last));
-            stored.or_else(|| self.pending.iter().map(|p| p.point.t).find(|x| *x >= limit))
-        };
         let found = match dir {
-            -1 => before(t.saturating_sub(1))?,
-            1 => after(t.saturating_add(1))?,
-            _ => match (before(t.min(self.last)), after(t)) {
+            -1 => self.before(t.saturating_sub(1))?,
+            1 => self.after(t.saturating_add(1))?,
+            _ => match (self.before(t), self.after(t)) {
                 (Some(b), Some(a)) => {
                     if t - b < a - t {
                         b
@@ -332,17 +411,39 @@ impl Store {
         Some((found, self.read(found)?))
     }
 
-    fn newest(&self, start: i64, limit: i64) -> Option<i64> {
-        self.entries(start).iter().rev().map(|e| e.point.t).find(|t| *t <= limit)
+    /// The last record up to `limit`.
+    fn before(&self, limit: i64) -> Option<i64> {
+        let limit = if self.last > 0 { limit.min(self.last) } else { limit };
+        let mut best = self.pending.iter().rev().map(|p| p.point.t).find(|t| *t <= limit);
+        for s in self.segments.iter().rev().filter(|s| s.start <= limit) {
+            if best.is_none_or(|b| s.end > b) {
+                best = best.max(self.entries(s.start).iter().rev().map(|e| e.point.t).find(|t| *t <= limit));
+            }
+        }
+        best
+    }
+
+    /// The first record from `limit` on.
+    fn after(&self, limit: i64) -> Option<i64> {
+        let mut best = self.pending.iter().map(|p| p.point.t).find(|t| *t >= limit);
+        for s in self.segments.iter().filter(|s| s.end >= limit) {
+            if s.start <= best.unwrap_or(self.last) {
+                let first = self.entries(s.start).iter().map(|e| e.point.t).find(|t| *t >= limit && *t <= self.last);
+                best = [best, first].into_iter().flatten().min();
+            }
+        }
+        best
     }
 
     fn read(&self, t: i64) -> Option<Vec<u8>> {
         if let Some(p) = self.pending.iter().find(|p| p.point.t == t) {
             return parse(&p.line).map(|(_, reading)| reading.to_vec());
         }
-        let start = *self.segments.iter().rev().find(|s| **s <= t)?;
-        let entries = self.entries(start);
-        let entry = &entries[entries.binary_search_by_key(&t, |e| e.point.t).ok()?];
+        // Of two the one from when the clock was right, which started first.
+        let (start, entry) = self.between(t, t).find_map(|s| {
+            let entry = self.entries(s).into_iter().find(|e| e.point.t == t)?;
+            Some((s, entry))
+        })?;
         let mut data = File::open(self.path(start, DATA)).ok()?;
         data.seek(SeekFrom::Start(entry.block.into())).ok()?;
         let mut block = BufReader::new(GzDecoder::new(BufReader::new(data)));
@@ -365,6 +466,10 @@ impl Drop for Store {
     }
 }
 
+fn keep(days: f64) -> i64 {
+    (days * DAY as f64) as i64
+}
+
 fn tenths(v: f64) -> u16 {
     (v * 10.0).round() as u16
 }
@@ -384,6 +489,32 @@ fn decode(b: &[u8; ENTRY]) -> Entry {
         |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]),
     );
     Entry { point: Point { t: whole(0).into(), cpu: half(4), mem: half(6) }, block: whole(8) }
+}
+
+/// The entries of what is in a file from the block at `from` on.
+fn index_of(raw: &[u8], from: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut block = 0;
+    while block < raw.len() {
+        let mut unpacked = BufReader::new(GzDecoder::new(&raw[block..]));
+        let mut line = Vec::new();
+        while let Ok(1..) = unpacked.read_until(b'\n', &mut line) {
+            if let Some((point, _)) = parse(&line) {
+                out.extend(encode(&Entry { point, block: from + block as u32 }));
+            }
+            line.clear();
+        }
+        let mut left = unpacked.into_inner();
+        block = if left.read(&mut [0]).is_ok() {
+            raw.len() - left.into_inner().len()
+        } else {
+            // Cut short by a crash, and then there is nothing after it, or
+            // damaged, and then the next block is still good.
+            let next = raw[block + 1..].windows(BLOCK.len()).position(|w| w == BLOCK);
+            next.map_or(raw.len(), |n| block + 1 + n)
+        };
+    }
+    out
 }
 
 /// Splits a line into its summary and the reading. One cut short by a crash
@@ -504,6 +635,7 @@ mod tests {
     fn what_is_too_old_is_deleted() {
         let dir = TempDir::new();
         let mut s = open(&dir, 3.0);
+        s.settled = Instant::now();
         for d in (0..10).rev() {
             (0..12).for_each(|i| add(&mut s, NOW - d * DAY + i * 30 - 400, d));
         }
@@ -512,6 +644,9 @@ mod tests {
         let mut s = open(&dir, 3.0);
         let first = s.span().unwrap().0;
         assert!(first >= NOW - 3 * DAY - 400 && times(&s)[0] >= first);
+        s.set_days(1.0, NOW);
+        assert_eq!(files(&dir), 2 * 4, "not so soon after the start");
+        s.settled = Instant::now();
         s.set_days(1.0, NOW);
         assert_eq!(files(&dir), 2 * 2);
         assert!(s.span().unwrap().0 >= NOW - DAY - 400);
@@ -577,5 +712,175 @@ mod tests {
         assert_eq!(times(&s).len(), 60);
         assert_eq!(s.at(base + 20 * 30, 0).unwrap().1, reading(20));
         assert!(Store::open(&dir.file("file", 1), 7.0, NOW).is_err());
+    }
+    #[test]
+    fn a_write_that_fails_half_way_is_made_good() {
+        let dir = TempDir::new();
+        let mut s = open(&dir, 7.0);
+        let base = NOW - 7200;
+        // A folder in its place stands in for an index there is no room for.
+        // The first time the files are new, the second time there is something
+        // in them already.
+        let index = dir.path().join(format!("{base}.{INDEX}"));
+        let away = dir.path().join("away");
+        fs::create_dir(&index).unwrap();
+        let mut failed = 0;
+        for i in 0..80 {
+            if i == 15 {
+                fs::remove_dir(&index).unwrap();
+            }
+            if i == 35 {
+                fs::rename(&index, &away).unwrap();
+                fs::create_dir(&index).unwrap();
+            }
+            if i == 50 {
+                fs::remove_dir(&index).unwrap();
+                fs::rename(&away, &index).unwrap();
+            }
+            failed += usize::from(s.add(base + i * 30, NOW, 1.0, 1.0, &reading(i)).is_err());
+        }
+        assert!((2..20).contains(&failed), "{failed} failures");
+        drop(s);
+        let all: Vec<i64> = (0..80).map(|i| base + i * 30).collect();
+        let s = open(&dir, 7.0);
+        assert_eq!(times(&s), all);
+        (0..80).for_each(|i| assert_eq!(s.at(base + i * 30, 0).unwrap().1, reading(i), "{i}"));
+        // And nothing is in the files twice.
+        for e in fs::read_dir(dir.path()).unwrap().flatten().filter(|e| e.path().extension().unwrap() == INDEX) {
+            fs::remove_file(e.path()).unwrap();
+        }
+        assert_eq!(times(&open(&dir, 7.0)), all);
+    }
+
+    #[test]
+    fn an_index_cut_short_hides_nothing() {
+        let base = NOW - 7200;
+        let index = |dir: &TempDir| dir.path().join(format!("{base}.{INDEX}"));
+        // What a power cut can leave: nothing at all, zeros, half an entry, or
+        // an index from before the last block.
+        let damage: [fn(&mut Vec<u8>); 5] = [
+            Vec::clear,
+            |b| b.fill(0),
+            |b| b.truncate(5),
+            |b| b.truncate(b.len() - 5),
+            |b| b.truncate(MAGIC.len() + 11 * ENTRY),
+        ];
+        for (n, damage) in damage.iter().enumerate() {
+            let dir = TempDir::new();
+            let mut s = open(&dir, 7.0);
+            (0..40).for_each(|i| add(&mut s, base + i * 30, i));
+            drop(s);
+            let mut raw = fs::read(index(&dir)).unwrap();
+            damage(&mut raw);
+            fs::write(index(&dir), raw).unwrap();
+            let s = open(&dir, 7.0);
+            assert_eq!(times(&s).len(), 40, "damage {n}");
+            assert_eq!(s.at(base + 39 * 30, 0).unwrap().1, reading(39));
+        }
+        // The other way round: the index was written and the records were not.
+        let dir = TempDir::new();
+        let mut s = open(&dir, 7.0);
+        (0..40).for_each(|i| add(&mut s, base + i * 30, i));
+        drop(s);
+        let data = dir.path().join(format!("{base}.{DATA}"));
+        let raw = fs::read(&data).unwrap();
+        fs::write(&data, &raw[..raw.len() / 2]).unwrap();
+        let s = open(&dir, 7.0);
+        let last = *times(&s).last().unwrap();
+        assert!(last > base && last < base + 39 * 30);
+        assert_eq!(s.at(NOW, 0).unwrap().0, last, "the last there is, not the last there was");
+    }
+
+    #[test]
+    fn a_clock_that_starts_wrong_deletes_and_hides_nothing() {
+        let dir = TempDir::new();
+        let mut s = open(&dir, 30.0);
+        let base = NOW - 20 * DAY;
+        (0..20 * 24).for_each(|i| add(&mut s, base + i * 3600, i));
+        drop(s);
+        let before = files(&dir);
+        // A year ahead, until the time comes in over the network.
+        let mut s = Store::open(dir.path(), 30.0, NOW + 365 * DAY).unwrap();
+        (0..20).for_each(|i| s.add(NOW + 365 * DAY + i * 30, NOW + 365 * DAY, 1.0, 1.0, b"{}").unwrap());
+        add(&mut s, NOW, 7);
+        assert_eq!((times(&s).len(), s.span()), (20 * 24 + 1, Some((base, NOW))));
+        drop(s);
+        assert!(files(&dir) > before);
+
+        // Or in 1970, right after a power cut that cost the last index a block.
+        let last = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path());
+        let last = last.filter(|p| p.extension().unwrap() == INDEX).max().unwrap();
+        let raw = fs::read(&last).unwrap();
+        fs::write(&last, &raw[..raw.len() - 9 * ENTRY]).unwrap();
+        drop(Store::open(dir.path(), 30.0, 100).unwrap());
+        assert_eq!(fs::read(&last).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_file_from_when_the_clock_was_ahead_takes_no_other_with_it() {
+        let dir = TempDir::new();
+        let day = NOW - NOW % DAY;
+        let mut s = Store::open(dir.path(), 1.0, day).unwrap();
+        s.settled = Instant::now();
+        // Two hours ahead for a while in the morning, then right for the rest
+        // of the day.
+        let at = |s: &mut Store, t: i64| s.add(t, t, 1.0, 1.0, b"{}").unwrap();
+        (0..12).for_each(|i| at(&mut s, day + 36_000 + i * 30));
+        (0..160).for_each(|i| at(&mut s, day + 29_000 + i * 300));
+        (0..12).for_each(|i| at(&mut s, day + DAY + 40_000 + i * 30));
+        assert!(times(&s).contains(&(day + 76_700)), "it is not a day old yet");
+        // Not for ever, though.
+        (0..12).for_each(|i| at(&mut s, day + 3 * DAY + i * 30));
+        assert_eq!(files(&dir), 2 * 2);
+    }
+
+    #[test]
+    fn a_damaged_block_costs_no_more_than_itself() {
+        let dir = TempDir::new();
+        let base = NOW - 7200;
+        let mut s = open(&dir, 7.0);
+        (0..40).for_each(|i| add(&mut s, base + i * 30, i));
+        drop(s);
+        let (data, index) = (dir.path().join(format!("{base}.{DATA}")), dir.path().join(format!("{base}.{INDEX}")));
+        let second = decode(&fs::read(&index).unwrap()[MAGIC.len() + 11 * ENTRY..][..ENTRY].try_into().unwrap()).block;
+        let mut raw = fs::read(&data).unwrap();
+        raw[second as usize + BLOCK.len() + 8..][..40].fill(0xff);
+        fs::write(&data, raw).unwrap();
+        fs::remove_file(index).unwrap();
+        let s = open(&dir, 7.0);
+        assert!((29..40).contains(&times(&s).len()), "{:?}", times(&s));
+        for i in [0, 10, 22, 39] {
+            assert_eq!(s.at(base + i * 30, 0).unwrap().1, reading(i));
+        }
+    }
+
+    #[test]
+    fn a_clock_that_was_ahead_does_not_stop_the_recording() {
+        let dir = TempDir::new();
+        let base = NOW - NOW % DAY;
+        let mut s = Store::open(dir.path(), 7.0, base).unwrap();
+        let at = |s: &mut Store, t: i64, n: i64| s.add(t, t, 1.0, 1.0, &reading(n)).unwrap();
+        // It starts two hours ahead, until the time comes in over the network.
+        (0..20).for_each(|i| at(&mut s, base + 7200 + i * 30, 900));
+        (0..400).for_each(|i| at(&mut s, base + i * 30, i));
+        let end = base + 399 * 30;
+        for restarted in [false, true] {
+            if restarted {
+                drop(s);
+                s = Store::open(dir.path(), 7.0, end).unwrap();
+            }
+            // All of the real ones, and of the others only what is not in
+            // their place.
+            let got = times(&s);
+            assert!(got.is_sorted_by(|a, b| a < b));
+            assert_eq!((got.len(), s.span()), (400, Some((base, end))), "restarted: {restarted}");
+            for i in [0, 100, 239, 245, 262, 300, 399] {
+                let want = |n: i64| Some((base + n * 30, reading(n)));
+                assert_eq!(s.at(base + i * 30, 0), want(i), "restarted: {restarted}");
+                if i > 0 {
+                    assert_eq!(s.at(base + i * 30, -1), want(i - 1));
+                }
+            }
+        }
     }
 }
