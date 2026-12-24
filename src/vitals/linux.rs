@@ -4,7 +4,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{CpuTimes, DEVICES_EVERY, MIN_DT, Memory, Pressure, Swap, memory_figures, percent, round1, unix_time};
+use super::{CpuTimes, DEVICES_EVERY, MIN_DT, Memory, Pressure, Swap, memory_figures, percent, round1};
+use crate::sys::since_boot;
 
 /// Linux counts blocks in 512-byte sectors whatever the device's own geometry.
 const SECTOR: u64 = 512;
@@ -27,7 +28,6 @@ pub struct Sys {
     netdev: ProcFile,
     diskstats: ProcFile,
     loadavg: ProcFile,
-    boot: u64,
 
     /// Physical adapters; None means "all but lo".
     adapters: Option<HashSet<Vec<u8>>>,
@@ -86,7 +86,6 @@ impl Sys {
             netdev: ProcFile::new("/proc/net/dev"),
             diskstats: ProcFile::new("/proc/diskstats"),
             loadavg: ProcFile::new("/proc/loadavg"),
-            boot: 0,
             adapters: None,
             disks: HashSet::new(),
             devices_at: None,
@@ -103,18 +102,8 @@ impl Sys {
     pub fn cpu(&mut self) -> Vec<CpuTimes> {
         let mut out = Vec::new();
         for line in lines(self.stat.read(&mut self.buf).unwrap_or_default()) {
-            let Some(rest) = line.strip_prefix(b"cpu") else {
-                // The boot time is further down the same file, past the long
-                // interrupt line, and never changes.
-                if self.boot > 0 {
-                    break;
-                }
-                if let Some(t) = line.strip_prefix(b"btime ") {
-                    self.boot = number(t);
-                    break;
-                }
-                continue;
-            };
+            // They come first, before the long interrupt line.
+            let Some(rest) = line.strip_prefix(b"cpu") else { break };
             if rest.first() == Some(&b' ') {
                 continue; // the total; the per-core lines are averaged instead
             }
@@ -243,10 +232,11 @@ impl Sys {
         }
     }
 
-    /// From /proc/stat rather than /proc/uptime, which some container runtimes
-    /// replace with the container's own age.
+    /// From the kernel's own count rather than /proc/uptime, which some
+    /// container runtimes replace with the container's own age, or the time of
+    /// boot, which moves when the clock is set.
     pub fn uptime(&self) -> u64 {
-        if self.boot == 0 { 0 } else { (unix_time() as u64).saturating_sub(self.boot) }
+        since_boot().as_secs()
     }
 
     /// How much of the time since the last call work sat waiting.
@@ -416,6 +406,14 @@ mod tests {
         assert_eq!(number(b"1234 kB"), 1234);
         assert_eq!(traffic(b" 100 1 2 3 4 5 6 7 200 9"), Some((100, 200)));
         assert_eq!(traffic(b" 100 1 2"), None);
+    }
+
+    #[test]
+    fn uptime_counts_from_when_the_machine_started() {
+        let stat = fs::read("/proc/stat").unwrap();
+        let boot = lines(&stat).find_map(|l| l.strip_prefix(b"btime ")).map(number).unwrap();
+        let want = crate::vitals::unix_time() as u64 - boot;
+        assert!(Sys::new().uptime().abs_diff(want) <= 2);
     }
 
     #[test]

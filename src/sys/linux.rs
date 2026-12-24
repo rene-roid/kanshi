@@ -202,11 +202,20 @@ pub fn yield_to_others(idle: bool) {
     }
 }
 
+fn clock(id: libc::clockid_t) -> Duration {
+    let mut t: libc::timespec = unsafe { zeroed() };
+    unsafe { libc::clock_gettime(id, &mut t) };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
 /// CPU time the calling thread has used.
 pub fn thread_cpu() -> Duration {
-    let mut t: libc::timespec = unsafe { zeroed() };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
-    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    clock(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+/// How long the machine has been up, whatever its clock was set to meanwhile.
+pub fn since_boot() -> Duration {
+    clock(libc::CLOCK_BOOTTIME)
 }
 
 /// Asks the kernel to forget a file's cached pages. The index is read once a
