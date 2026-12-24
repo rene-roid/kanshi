@@ -17,14 +17,14 @@
 //! memory whole, however many folders there are.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::codec::{Decode, checksum, put_bytes, put_number};
 use crate::sys;
 
-const MAGIC: &[u8; 8] = b"KANSHIX2";
+const MAGIC: &[u8; 8] = b"KANSHIX3";
 
 /// A walk starts over after this long. A file that is neither recent nor large
 /// and grows in place is only noticed then, or by a rescan.
@@ -104,6 +104,8 @@ pub struct Head {
     /// nanoseconds.
     pub full_at: i64,
     pub pass_at: i64,
+    /// Bytes that may have been counted twice since the full walk.
+    pub doubt: u64,
 }
 
 impl Head {
@@ -111,6 +113,18 @@ impl Head {
     /// is not: nothing says how old it really is.
     fn usable(&self, now: i64) -> bool {
         now >= self.full_at && now - self.full_at <= FULL_EVERY.as_nanos() as i64
+    }
+
+    /// The start of the file. It takes the same room whatever the doubt.
+    fn encode(&self) -> Vec<u8> {
+        let mut body = self.doubt.to_le_bytes().to_vec();
+        for n in [self.dev, self.full_at as u64, self.pass_at as u64] {
+            put_number(&mut body, n);
+        }
+        put_bytes(&mut body, self.key.as_bytes());
+        let mut out = MAGIC.to_vec();
+        frame(&mut out, &body);
+        out
     }
 }
 
@@ -121,7 +135,7 @@ pub struct Writer {
     tmp: PathBuf,
     /// Only created once there is enough to write.
     file: Option<File>,
-    head: Head,
+    pub head: Head,
     buf: Vec<u8>,
     records: usize,
     failed: Option<io::Error>,
@@ -178,16 +192,9 @@ impl Writer {
         let file = match &mut self.file {
             Some(f) => f,
             None => {
-                let mut head = MAGIC.to_vec();
-                let mut body = Vec::new();
-                for n in [self.head.dev, self.head.full_at as u64, self.head.pass_at as u64] {
-                    put_number(&mut body, n);
-                }
-                put_bytes(&mut body, self.head.key.as_bytes());
-                frame(&mut head, &body);
                 fs::create_dir_all(self.tmp.parent().unwrap_or(Path::new(".")))?;
                 let f = self.file.insert(File::create(&self.tmp)?);
-                f.write_all(&head)?;
+                f.write_all(&self.head.encode())?;
                 f
             }
         };
@@ -207,7 +214,10 @@ impl Writer {
         if let Some(e) = self.failed.take() {
             return Err(e);
         }
-        if let Some(f) = self.file.take() {
+        if let Some(mut f) = self.file.take() {
+            // The doubt is only known now.
+            f.rewind()?;
+            f.write_all(&self.head.encode())?;
             sys::drop_cache(&f);
         }
         fs::rename(&self.tmp, &self.path).map(|()| true)
@@ -243,9 +253,15 @@ impl Stream {
         let mut file = File::open(path).ok()?;
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic).ok()?;
-        let head = Head { key: String::new(), dev: 0, full_at: 0, pass_at: 0 };
+        let head = Head { key: String::new(), dev: 0, full_at: 0, pass_at: 0, doubt: 0 };
         let mut s = Stream { file, head, buf: Vec::new(), at: 0, ended: magic != *MAGIC };
-        s.head = Head { dev: s.number()?, full_at: s.number()? as i64, pass_at: s.number()? as i64, key: s.string()? };
+        s.head = Head {
+            doubt: u64::from_le_bytes(s.take(8)?.try_into().ok()?),
+            dev: s.number()?,
+            full_at: s.number()? as i64,
+            pass_at: s.number()? as i64,
+            key: s.string()?,
+        };
         Some(s)
     }
 
@@ -407,7 +423,7 @@ mod tests {
     const NOW: i64 = 1_800_000_000_000_000_000;
 
     fn head(key: &str) -> Head {
-        Head { key: key.into(), dev: 7, full_at: NOW - 1000, pass_at: NOW }
+        Head { key: key.into(), dev: 7, full_at: NOW - 1000, pass_at: NOW, doubt: 0 }
     }
 
     /// Every folder but the first is in the first.
@@ -431,6 +447,7 @@ mod tests {
             }
             w.record(&r);
         }
+        w.head.doubt = n as u64;
         store.keep(w).unwrap();
     }
 
@@ -440,7 +457,7 @@ mod tests {
         let mut store = Store::new(&dir.path().join("cache"));
         write(&mut store, "/a", 5000);
         let mut s = store.open("/a", 7, NOW).unwrap();
-        assert_eq!(s.head, head("/a"));
+        assert_eq!(s.head, Head { doubt: 5000, ..head("/a") });
         let mut r = Record::default();
         assert!(s.next(&mut r));
         assert_eq!((r.kids.len(), r.kids[4998].ino, r.name(r.kids[9].name)), (4999, 14997, &b"folder number 10"[..]));
@@ -466,7 +483,9 @@ mod tests {
         assert!(store.open("/a", 8, NOW).is_none(), "on another filesystem");
         assert!(store.open("/a", 7, NOW + FULL_EVERY.as_nanos() as i64).is_none(), "too old");
         assert!(store.open("/a", 7, NOW - 2000).is_none(), "from the future");
-        for old in [&b"KIDX\x01\0\0\0 from the version before"[..], b"", b"KANSHIX2", b"KANSHIX2\xFF\xFF\xFF\xFF1234"] {
+        let mut before = fs::read(store.path("/a")).unwrap();
+        before[7] = b'2';
+        for old in [&before[..], b"KIDX\x01\0\0\0 from another", b"", b"KANSHIX3", b"KANSHIX3\xFF\xFF\xFF\xFF1234"] {
             fs::write(store.path("/a"), old).unwrap();
             assert!(store.open("/a", 7, NOW).is_none());
         }
@@ -502,7 +521,7 @@ mod tests {
         write(&mut store, inside, 600);
         write(&mut store, beside, 600);
         fs::write(store.dir.join("tmp-123"), "left by a crash").unwrap();
-        fs::write(store.dir.join("0000000000000000.idx"), "KIDX").unwrap();
+        fs::write(store.dir.join("0000000000000000.idx"), "KANSHIX2").unwrap();
         fs::write(store.dir.join("notes.txt"), "somebody else's").unwrap();
         store.tidied = false;
         write(&mut store, a, 600);

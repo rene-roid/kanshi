@@ -307,6 +307,7 @@ mod index_walks {
         _home: TempDir,
         store: index::Store,
         racy: Duration,
+        doubt: u64,
         excluded: Vec<String>,
     }
 
@@ -316,7 +317,7 @@ mod index_walks {
             let store = index::Store::new(&home.path().join("cache"));
             let disk = TempDir::new();
             assert!(dir::keeps_ctime(&Dir::open(disk.path()).unwrap()), "point TMPDIR at ext4, xfs, btrfs or tmpfs");
-            Bench { disk, _home: home, store, racy: Duration::ZERO, excluded: vec![] }
+            Bench { disk, _home: home, store, racy: Duration::ZERO, doubt: u64::MAX, excluded: vec![] }
         }
 
         /// Walks and returns the result and how many things were looked at.
@@ -332,6 +333,7 @@ mod index_walks {
                 progress: &progress,
                 pace: Pace::new(&cancel, Share::Cpu(&cpu), &mut meter),
                 racy: self.racy,
+                doubt: self.doubt,
                 index: keep.then_some(&mut self.store),
                 warn: &|e| panic!("{e}"),
             };
@@ -443,6 +445,26 @@ mod index_walks {
         let before = b.walk().0[0].size;
         fs::hard_link(b.at("d1/e1/large"), b.at("d15/large")).unwrap();
         assert_eq!(b.walk().0[0].size, before);
+    }
+
+    #[test]
+    fn what_may_count_twice_does_not_add_up() {
+        let mut b = Bench::new();
+        b.doubt = walk::DOUBT;
+        b.fill(600, 1);
+        b.old_file("films/one", 4_000_000);
+        for i in 0..8 {
+            b.old_file(&format!("photos/{i}/old"), 35_000);
+        }
+        let before = b.walk().0[0].size;
+        let mut over = Vec::new();
+        // Each is 0.4% of it all, so none is worth walking it all again for.
+        for i in 0..8 {
+            fs::create_dir_all(b.at(&format!("backup/{i}"))).unwrap();
+            fs::hard_link(b.at(&format!("photos/{i}/old")), b.at(&format!("backup/{i}/old"))).unwrap();
+            over.push(b.walk().0[0].size - before);
+        }
+        assert!(over[0] > 0 && over.iter().all(|n| *n < before / 200), "{over:?}");
     }
 
     #[test]

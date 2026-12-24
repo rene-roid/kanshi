@@ -616,6 +616,7 @@ impl Scanner {
             progress: &self.done,
             pace: Pace::new(cancel, share, meter),
             racy: walk::RACY,
+            doubt: walk::DOUBT,
             index: index.as_mut(),
             warn: &|e| {
                 if !self.index_failed.swap(true, Relaxed) {

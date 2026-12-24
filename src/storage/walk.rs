@@ -84,8 +84,9 @@ const HOT_SIZE: u64 = 64 << 20;
 const HOT_PER_DIR: usize = 32;
 
 /// How much may be counted twice before a walk is done over in full: one part
-/// in this many of the whole, or this many bytes. The tests want it exact.
-const DOUBT: u64 = if cfg!(test) { u64::MAX } else { 200 };
+/// in this many of the whole, or this many bytes. It adds up from walk to
+/// walk, since the next one goes by what this one found.
+pub const DOUBT: u64 = 200;
 const DOUBT_BYTES: u64 = 1 << 30;
 
 pub struct Walk<'a> {
@@ -96,8 +97,9 @@ pub struct Walk<'a> {
     /// Bytes counted so far.
     pub progress: &'a AtomicU64,
     pub pace: Pace<'a>,
-    /// RACY, other than in tests.
+    /// RACY and DOUBT, other than in tests.
     pub racy: Duration,
+    pub doubt: u64,
     /// None when there is nowhere to keep an index.
     pub index: Option<&'a mut Store>,
     /// Told about an index that could not be written, which only means that
@@ -125,10 +127,9 @@ impl Walk<'_> {
         let ordinary = keeps_ctime(&root);
         let store = self.index.as_deref_mut().filter(|_| ordinary);
         let old = store.as_ref().filter(|_| !full).and_then(|s| s.open(&key, meta.dev, now));
-        let new = store.map(|s| {
-            let full_at = old.as_ref().map_or(now, |o| o.head.full_at);
-            s.create(Head { key: key.clone(), dev: meta.dev, full_at, pass_at: now }, now)
-        });
+        let (full_at, before) = old.as_ref().map_or((now, 0), |o| (o.head.full_at, o.head.doubt));
+        let head = Head { key: key.clone(), dev: meta.dev, full_at, pass_at: now, doubt: before };
+        let new = store.map(|s| s.create(head, now));
         let mut pass = Pass {
             dev: meta.dev,
             racy_after: now - self.racy.as_nanos() as i64,
@@ -164,9 +165,10 @@ impl Walk<'_> {
         }
         let Pass { mut nodes, links, new, .. } = pass;
         total(&mut nodes);
-        let doubt = links.doubt();
-        let doubtful = doubt > nodes[0].size / DOUBT || doubt > DOUBT_BYTES;
-        if let (Some(new), Some(store)) = (new, self.index.as_deref_mut()) {
+        let doubt = before + links.doubt();
+        let doubtful = doubt > nodes[0].size / self.doubt || doubt > DOUBT_BYTES;
+        if let (Some(mut new), Some(store)) = (new, self.index.as_deref_mut()) {
+            new.head.doubt = doubt;
             if doubtful {
                 store.forget(&key);
             } else if let Err(e) = store.keep(new) {

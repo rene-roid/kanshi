@@ -155,8 +155,8 @@ written in place — is counted at its old size until the next full walk, at mos
 reads everything.
 
 A second name given to an old file is the other awkward case, because the folder that already counted it does not change.
-The file's own ctime gives it away. When more than 0.5% of the size, or 1 GB, may have been counted twice, the walk is
-done again in full.
+The file's own ctime gives it away. When more than 0.5% of the size, or 1 GB, may have been counted twice since the last
+full walk, the walk is done again in full.
 
 A folder changed within two seconds of being read is not trusted, since old ext4 filesystems keep whole seconds. The
 index is only used where ctime can be relied on: ext2/3/4, XFS, Btrfs, F2FS and tmpfs. Every block of it carries a
