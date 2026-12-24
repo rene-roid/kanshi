@@ -22,26 +22,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          # There are no third-party modules, so there is nothing to cache.
-          cache: false
-
-      - name: Vet
-        run: go vet ./...
-
-      - name: Vet the other platform's code
-        shell: bash
+      # The runners come with rustup. There are few enough dependencies that
+      # caching them would save next to nothing.
+      - name: Install Rust
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then GOOS=linux go vet ./...; else GOOS=windows go vet ./...; fi
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+
+      - name: Check the formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Test
-        run: go test -count=1 ./...
-
-      - name: Test for data races
-        if: runner.os == 'Linux'
-        run: go test -race -count=1 ./...
+        run: cargo test --locked
 
       - name: Smoke test the binary
         shell: bash

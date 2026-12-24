@@ -17,10 +17,8 @@ pnpm-debug.log*
 .yarn/
 .pnp.*
 
-# Go build output — the binary is named after the module
-/kanshi
-*.test
-*.out
+# Rust build output
+/target/
 
 # Build and test output
 build/
@@ -33,11 +31,11 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Release builds and Windows resource objects
+# Release builds
 *.exe
-*.syso
 kanshi-smoke*
 smoke.log
 vitals.json
 storage.json
 kanshi.env
+dashboard.env

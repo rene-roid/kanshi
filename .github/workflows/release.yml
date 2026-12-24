@@ -30,7 +30,6 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
       number: ${{ steps.v.outputs.number }}
-      winver: ${{ steps.v.outputs.winver }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,8 +50,6 @@ jobs:
           {
             echo "version=$VERSION"
             echo "number=${VERSION#v}"
-            # Windows version resources want four plain numbers.
-            echo "winver=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.0"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -61,49 +58,50 @@ jobs:
     uses: ./.github/workflows/ci.yml
 
   binaries:
-    name: Build binaries
+    name: Build binaries (${{ matrix.system }})
     needs: [check, test]
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - system: linux
+            os: ubuntu-latest
+            targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          # Built on Windows for the resource compiler, which puts in the icon
+          # and version details, and for Microsoft's linker.
+          - system: windows
+            os: windows-latest
+            targets: x86_64-pc-windows-msvc aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache: false
-
-      - name: Give the Windows executable its icon and version details
-        env:
-          WINVER: ${{ needs.check.outputs.winver }}
+      - name: Install Rust
+        shell: bash
         run: |
-          go install github.com/tc-hib/go-winres@v0.3.3
-          "$(go env GOPATH)/bin/go-winres" simply \
-            --arch amd64,arm64 --manifest cli \
-            --icon web/apple-touch-icon.png \
-            --product-name kanshi --file-description "kanshi dashboard" \
-            --original-filename kanshi.exe --copyright "Copyright (c) rene-roid. AGPL-3.0 License." \
-            --product-version "$WINVER" --file-version "$WINVER"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.targets }}
 
-      # Everything cross-compiles from here: CGO is off and there are no
-      # third-party modules, so no Windows or ARM runner is needed.
       - name: Build
+        shell: bash
         env:
-          VERSION: ${{ needs.check.outputs.version }}
+          KANSHI_VERSION: ${{ needs.check.outputs.version }}
+          # There is no C in here, so the linker that comes with Rust is all
+          # another architecture takes.
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
           mkdir dist
-          for target in windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
-            os=${target%/*} arch=${target#*/} ext=
-            [ "$os" = windows ] && ext=.exe
-            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath \
-              -ldflags "-s -w -X main.version=$VERSION" -o "dist/kanshi-$os-$arch$ext" .
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+            case $target in x86_64*) arch=amd64 ;; *) arch=arm64 ;; esac
+            ext=; [ "$RUNNER_OS" = Windows ] && ext=.exe
+            cp "target/$target/release/kanshi$ext" "dist/kanshi-${{ matrix.system }}-$arch$ext"
           done
-          cp packaging/kanshi.service dist/
-          (cd dist && sha256sum -- * > SHA256SUMS)
           ls -l dist
 
       - uses: actions/upload-artifact@v7
         with:
-          name: binaries
+          name: binaries-${{ matrix.system }}
           path: dist/
           if-no-files-found: error
 
@@ -153,10 +151,20 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
       - uses: actions/download-artifact@v8
         with:
-          name: binaries
+          pattern: binaries-*
+          merge-multiple: true
           path: dist
+
+      - name: Add the systemd unit and the checksums
+        run: |
+          cp packaging/kanshi.service dist/
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Write the install notes
         env:

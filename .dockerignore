@@ -1,7 +1,7 @@
-.git
-.github
-.env
-*.env
-docs
-README.md
-packaging
+# Only what the build reads.
+*
+!Cargo.toml
+!Cargo.lock
+!build.rs
+!src
+!web
