@@ -517,8 +517,14 @@ impl Session {
             let sent: Vec<bool> =
                 ids.iter().zip(&mut conns).map(|(id, c)| c.send(&stats(id), deadline).is_ok()).collect();
             for ((id, c), sent) in ids.iter().zip(&mut conns).zip(sent) {
+                // One it never answers for must not cost the others theirs.
+                let deadline = deadline.max(Instant::now() + PATIENCE / 100);
                 let used = if sent { c.receive::<Stats>(deadline).ok() } else { None };
                 out.insert(id.clone(), used.map(|s| (Instant::now(), s.usage())));
+            }
+            // An answer that is still to come must not be taken for the next.
+            if ids.iter().any(|id| out[id].is_none()) {
+                conns.clear();
             }
         }
         out

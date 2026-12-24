@@ -83,6 +83,8 @@ mod daemon {
         dropped: Option<String>,
         /// How long describing one takes.
         slow: Duration,
+        /// A container whose figures come when nobody waits for them any more.
+        late: Option<String>,
         cpu: u64,
     }
 
@@ -131,10 +133,11 @@ mod daemon {
                     } else if path.contains("/stats") {
                         s.cpu += 1_000_000;
                         let cpu = s.cpu;
+                        let memory = id.trim_start_matches(char::is_alphabetic).parse().unwrap_or(500);
                         (
                             "stats",
                             Some(format!(
-                                r#"{{"cpu_stats":{{"cpu_usage":{{"total_usage":{cpu}}},"system_cpu_usage":1}},"memory_stats":{{"usage":500}}}}"#
+                                r#"{{"cpu_stats":{{"cpu_usage":{{"total_usage":{cpu}}},"system_cpu_usage":1}},"memory_stats":{{"usage":{memory}}}}}"#
                             )),
                         )
                     } else {
@@ -150,6 +153,7 @@ mod daemon {
                     }
                     let slow = match what {
                         "inspect" => s.slow,
+                        "stats" if s.late.as_ref() == Some(&id) => PATIENCE * 5 / 4,
                         _ => Duration::ZERO,
                     };
                     drop(s);
@@ -320,6 +324,17 @@ mod daemon {
             let r = c.sample(MACHINE);
             names(&r) == ["bbb-1", "ddd-1", "eee-1", "job", "aaa-1"] && r.containers[4].state == "exited"
         });
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_another_containers() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        ["c10", "c20", "c30", "c40"].iter().for_each(|id| d.put(id, id, "running", ""));
+        d.0.lock().unwrap().late = Some("c10".into());
+        let r = Client::new(&host, "", 2).sample(MACHINE);
+        let used: Vec<_> = r.containers.iter().map(|c| (c.name.as_str(), c.no_stats, c.mem_used)).collect();
+        assert_eq!(used, [("c10", true, 0), ("c20", false, 20), ("c30", false, 30), ("c40", false, 40)]);
     }
 
     #[test]
