@@ -70,7 +70,7 @@ impl Dir {
     pub fn meta(&self) -> io::Result<Meta> {
         // A walk never comes to another volume here anyway: folders one is
         // mounted in are links, and those are passed over.
-        Ok(Meta { dir: true, file: false, dev: 0, ino: 0, links: 1, size: 0, ctime: 0, mtime: 0 })
+        Ok(Meta { dir: true, file: false, dev: 0, ino: 0, links: 1, size: 0, len: 0, ctime: 0, mtime: 0 })
     }
 
     pub fn enter(&self, rd: &mut Reader, name: &str) -> Option<(String, Dir)> {
@@ -217,6 +217,7 @@ fn meta(e: &fs::FILE_ID_BOTH_DIR_INFO, name: &[u16], system: bool) -> Option<Met
         // turn up keeps it from being forgotten too soon.
         links: if system && !dir { u32::MAX } else { 1 },
         size: if dir { 0 } else { e.AllocationSize as u64 },
+        len: if dir { 0 } else { e.EndOfFile as u64 },
         ctime: e.ChangeTime,
         mtime: 0,
     })

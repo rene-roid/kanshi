@@ -149,10 +149,10 @@ to be read again either. Each walk counts a file at the first of its names it me
 track, and a name that turns up again is not even looked at, since a listing comes with the inode numbers.
 
 **What it cannot see** is a file being written to in place, which changes nothing about its folder. Files written in the
-last 48 hours, and those over 64 MB, are listed by name and looked at every time: that is where such writes nearly always
-land. A folder with more than 32 of them is read in full. What is left — a small file untouched for two days and then
-written in place — is counted at its old size until the next full walk, at most seven days later. **Rescan** always
-reads everything.
+last 48 hours, those over 64 MB, and those over 1 GB with their holes counted, as disk images are, get listed by name and
+looked at every time: that is where such writes nearly always land. A folder with more than 32 of them is read in full.
+What is left — a small file untouched for two days and then written in place — is counted at its old size until the next
+full walk, at most seven days later. **Rescan** always reads everything.
 
 A second name given to an old file is the other awkward case, because the folder that already counted it does not change.
 The file's own ctime gives it away. When more than 0.5% of the size, or 1 GB, may have been counted twice since the last

@@ -33,6 +33,8 @@ pub struct Meta {
     pub links: u32,
     /// Bytes it takes up on the disk.
     pub size: u64,
+    /// How long it says it is, holes included.
+    pub len: u64,
     /// Unix nanoseconds.
     pub ctime: i64,
     pub mtime: i64,
@@ -80,6 +82,8 @@ pub const RACY: Duration = Duration::from_secs(2);
 /// written to again: logs, databases, disk images, downloads.
 const HOT_AGE: Duration = Duration::from_secs(48 * 3600);
 const HOT_SIZE: u64 = 64 << 20;
+/// The same for one that is mostly holes, like a new disk image.
+const HOT_LEN: u64 = 1 << 30;
 /// Past this many in one folder, reading it in full costs about the same.
 const HOT_PER_DIR: usize = 32;
 
@@ -455,7 +459,7 @@ struct Found {
 }
 
 fn is_hot(m: &Meta, after: i64) -> bool {
-    m.mtime > after || m.size >= HOT_SIZE
+    m.mtime > after || m.size >= HOT_SIZE || m.len >= HOT_LEN
 }
 
 fn some_excluded(excluded: &[String], path: &str) -> bool {
@@ -584,7 +588,7 @@ mod tests {
     use super::*;
 
     fn file(ino: u64, links: u32, ctime: i64) -> Meta {
-        Meta { dir: false, file: true, dev: 1, ino, links, size: 1024, ctime, mtime: 0 }
+        Meta { dir: false, file: true, dev: 1, ino, links, size: 1024, len: 1024, ctime, mtime: 0 }
     }
 
     #[test]

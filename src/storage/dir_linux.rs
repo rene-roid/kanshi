@@ -38,6 +38,7 @@ fn meta(r: i32, st: &libc::stat) -> io::Result<Meta> {
         ino: st.st_ino,
         links: u32::try_from(st.st_nlink).unwrap_or(u32::MAX),
         size: st.st_blocks as u64 * 512,
+        len: st.st_size as u64,
         ctime: nanos(st.st_ctime, st.st_ctime_nsec),
         mtime: nanos(st.st_mtime, st.st_mtime_nsec),
     })

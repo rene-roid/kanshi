@@ -298,6 +298,7 @@ fn keys_know_what_they_are_in() {
 mod index_walks {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::FileExt;
     use std::time::SystemTime;
 
     use super::*;
@@ -364,9 +365,13 @@ mod index_walks {
 
         /// A file that was written long ago.
         fn old_file(&self, rel: &str, n: usize) {
-            let p = self.disk.file(rel, n);
+            self.disk.file(rel, n);
+            self.age(rel);
+        }
+
+        fn age(&self, rel: &str) {
             let then = SystemTime::now() - Duration::from_secs(90 * 86_400);
-            File::options().write(true).open(p).unwrap().set_modified(then).unwrap();
+            File::options().write(true).open(self.at(rel)).unwrap().set_modified(then).unwrap();
         }
 
         fn at(&self, rel: &str) -> PathBuf {
@@ -411,6 +416,14 @@ mod index_walks {
         }
         b.walk();
         OpenOptions::new().append(true).open(b.at("busy/49")).unwrap().write_all(&[7; 90_000]).unwrap();
+        assert_eq!(b.walk().0, b.truth());
+        // Small and old, but with room to grow into.
+        b.old_file("vm/disk.img", 5000);
+        let image = OpenOptions::new().write(true).open(b.at("vm/disk.img")).unwrap();
+        image.set_len(2 << 30).unwrap();
+        b.age("vm/disk.img");
+        b.walk();
+        image.write_all_at(&[7; 90_000], 1 << 30).unwrap();
         assert_eq!(b.walk().0, b.truth());
     }
 
