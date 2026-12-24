@@ -55,9 +55,10 @@ const BACKGROUND: f64 = 0.05;
 /// How many files are looked at between two looks at the clock.
 const STEP: u32 = 64;
 
-pub struct Pace<'a> {
-    cancel: &'a Cancel,
-    share: Share<'a>,
+/// What the walks of a thread have used and not rested for yet. It goes from
+/// each to the next: many a folder is done before a rest is due, and there can
+/// be thousands of those in a row.
+pub struct Meter {
     steps: u32,
     mark: Instant,
     cpu: Duration,
@@ -66,21 +67,36 @@ pub struct Pace<'a> {
     /// waiting for the disk or a sleep that went on too long.
     owed: f64,
     headroom: Option<Headroom>,
-    #[cfg(test)]
-    pub taken: u32,
 }
 
-impl<'a> Pace<'a> {
-    pub fn new(cancel: &'a Cancel, share: Share<'a>) -> Pace<'a> {
-        Pace {
-            cancel,
-            share,
+impl Meter {
+    /// For the thread this is called on.
+    pub fn new() -> Meter {
+        Meter {
             steps: 0,
             mark: Instant::now(),
             cpu: thread_cpu(),
             slept: Duration::ZERO,
             owed: 0.0,
             headroom: Headroom::new(),
+        }
+    }
+}
+
+pub struct Pace<'a> {
+    cancel: &'a Cancel,
+    share: Share<'a>,
+    meter: &'a mut Meter,
+    #[cfg(test)]
+    pub taken: u32,
+}
+
+impl<'a> Pace<'a> {
+    pub fn new(cancel: &'a Cancel, share: Share<'a>, meter: &'a mut Meter) -> Pace<'a> {
+        Pace {
+            cancel,
+            share,
+            meter,
             #[cfg(test)]
             taken: 0,
         }
@@ -93,31 +109,32 @@ impl<'a> Pace<'a> {
         {
             self.taken += 1;
         }
-        self.steps += 1;
-        if self.steps < STEP { Ok(()) } else { self.check() }
+        self.meter.steps += 1;
+        if self.meter.steps < STEP { Ok(()) } else { self.check() }
     }
 
     fn check(&mut self) -> Result<(), Stop> {
-        self.steps = 0;
-        if let Some(h) = &mut self.headroom {
+        let m = &mut *self.meter;
+        m.steps = 0;
+        if let Some(h) = &mut m.headroom {
             h.keep();
         }
-        let wall = self.mark.elapsed();
-        self.mark += wall;
+        let wall = m.mark.elapsed();
+        m.mark += wall;
         let (used, share, enough) = match self.share {
             Share::Cpu(percent) => {
                 let cpu = thread_cpu();
-                (cpu - std::mem::replace(&mut self.cpu, cpu), f64::from(percent.load(Relaxed)) / 100.0, 0.02)
+                (cpu - std::mem::replace(&mut m.cpu, cpu), f64::from(percent.load(Relaxed)) / 100.0, 0.02)
             }
-            Share::Background => (wall.saturating_sub(self.slept), BACKGROUND, 0.5),
+            Share::Background => (wall.saturating_sub(m.slept), BACKGROUND, 0.5),
         };
-        self.slept = Duration::ZERO;
-        if let Some(mut rest) = due(&mut self.owed, used, wall, share, enough) {
+        m.slept = Duration::ZERO;
+        if let Some(mut rest) = due(&mut m.owed, used, wall, share, enough) {
             if matches!(self.share, Share::Background) && disk_busy() {
                 rest = Duration::from_secs(10);
             }
             self.cancel.sleep(rest);
-            self.slept = self.mark.elapsed();
+            m.slept = m.mark.elapsed();
         }
         if self.cancel.is_set() { Err(Stop) } else { Ok(()) }
     }
@@ -168,8 +185,8 @@ mod tests {
         let (cancel, percent) = (Cancel::default(), AtomicU32::new(1));
         std::thread::scope(|s| {
             let walk = s.spawn(|| {
-                let mut pace = Pace::new(&cancel, Share::Cpu(&percent));
-                pace.owed = 1e6;
+                let mut meter = Meter { owed: 1e6, ..Meter::new() };
+                let mut pace = Pace::new(&cancel, Share::Cpu(&percent), &mut meter);
                 while pace.step().is_ok() {}
             });
             cancel.cancel();

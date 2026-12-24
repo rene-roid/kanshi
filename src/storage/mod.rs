@@ -39,7 +39,7 @@ use crate::sys::{self, lock};
 use crate::vitals::{round1, unix_time};
 use cache::{Cache, Sized};
 use dir::{Dir, Reader, SEPARATOR, name_key};
-use pace::{Cancel, Pace, Share};
+use pace::{Cancel, Meter, Pace, Share};
 use queue::{Job, Kind, Queue};
 use walk::{Meta, Node, Seen, Walk};
 
@@ -553,14 +553,15 @@ impl Scanner {
         // It never goes back to normal: Linux lets nobody raise a priority
         // again, so the thread ends with the queue.
         sys::yield_to_others(false);
-        let (mut idle, mut saved) = (false, Instant::now());
+        let (mut idle, mut saved, mut meter) = (false, Instant::now(), Meter::new());
         while let Some((key, job, cancel)) = self.next() {
             let background = job.kind == Kind::Background;
             if idle != background {
                 idle = background;
                 sys::yield_to_others(idle);
+                meter = Meter::new(); // the two are not measured alike
             }
-            self.walk_one(&key, &job, &cancel);
+            self.walk_one(&key, &job, &cancel, &mut meter);
             if saved.elapsed() > SAVE_EVERY {
                 self.save();
                 saved = Instant::now();
@@ -596,7 +597,7 @@ impl Scanner {
         }
     }
 
-    fn walk_one(&self, key: &str, job: &Job, cancel: &Cancel) {
+    fn walk_one(&self, key: &str, job: &Job, cancel: &Cancel, meter: &mut Meter) {
         let started = unix_time() as i64;
         let excluded = lock(&self.excluded).clone();
         let mut index = lock(&self.index);
@@ -605,7 +606,7 @@ impl Scanner {
             depth: self.tree_depth,
             excluded: &excluded,
             progress: &self.done,
-            pace: Pace::new(cancel, share),
+            pace: Pace::new(cancel, share, meter),
             racy: walk::RACY,
             index: index.as_mut(),
             warn: &|e| {

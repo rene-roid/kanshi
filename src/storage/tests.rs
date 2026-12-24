@@ -227,6 +227,27 @@ fn folders_opened_lately_are_kept_fresh_for_the_next_visit() {
     assert_eq!(s.tend(), None);
 }
 
+/// None of these takes long enough for a rest of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn small_folders_add_up_to_a_rest() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    for i in 0..300 {
+        disk.file(&format!("{i}/x"), 1);
+    }
+    let mut cfg = config(disk.path(), &home);
+    let s = scanner(&cfg);
+    settled(&s, "");
+    cfg.settings.storage_cpu = 1.0;
+    s.configure(&cfg.settings);
+    s.rescan(0, "").unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(s.status().scanning, "1% of a core would take it seconds");
+    cfg.settings.storage_cpu = 100.0;
+    s.configure(&cfg.settings);
+    drained(&s);
+}
+
 #[test]
 fn keys_know_what_they_are_in() {
     let k = |s: &str| if cfg!(windows) { format!("c:{}", s.replace('/', "\\")) } else { s.to_string() };
@@ -271,11 +292,12 @@ mod index_walks {
             // milliseconds, and nothing here may fall in the same tick.
             thread::sleep(Duration::from_millis(15));
             let (cancel, progress, cpu) = (Cancel::default(), AtomicU64::new(0), AtomicU32::new(100));
+            let mut meter = Meter::new();
             let mut w = Walk {
                 depth: 3,
                 excluded: &self.excluded,
                 progress: &progress,
-                pace: Pace::new(&cancel, Share::Cpu(&cpu)),
+                pace: Pace::new(&cancel, Share::Cpu(&cpu), &mut meter),
                 racy: self.racy,
                 index: keep.then_some(&mut self.store),
                 warn: &|e| panic!("{e}"),
