@@ -24,6 +24,7 @@ mod walk;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -573,7 +574,12 @@ impl Scanner {
                 sys::yield_to_others(idle);
                 meter = Meter::new(); // the two are not measured alike
             }
-            self.walk_one(&key, &job, &cancel, &mut meter);
+            // The panic has been printed. One folder it cannot get through must
+            // not be the end of measuring all others.
+            let walk = AssertUnwindSafe(|| self.walk_one(&key, &job, &cancel, &mut meter));
+            if panic::catch_unwind(walk).is_err() {
+                lock(&self.state).queue.current = None;
+            }
             if saved.elapsed() > SAVE_EVERY {
                 self.save();
                 saved = Instant::now();

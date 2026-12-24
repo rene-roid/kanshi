@@ -223,6 +223,23 @@ fn sizes_from_the_future_are_measured_again() {
     assert!(known() > after);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn a_walk_that_panics_is_not_the_last_one() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/b/x", 5000);
+    disk.file("c/x", 5000);
+    let s = scanner(&config(disk.path(), &home));
+    // So long ago that working out how long panics, in a debug build.
+    let bad = roots::key(&disk.path().join("a/b").to_string_lossy());
+    lock(&s.cache).put(&bad, Sized { at: i64::MIN, ..Sized::default() });
+    s.list(0, "").unwrap();
+    drained(&s);
+    assert_eq!(s.list(0, "").unwrap().dirs.iter().filter(|d| d.pending).count(), 1, "only the one that fails");
+    lock(&s.cache).remove(&bad);
+    settled(&s, "");
+}
+
 #[test]
 fn a_cache_that_cannot_be_saved_says_so() {
     let (disk, home) = (TempDir::new(), TempDir::new());
