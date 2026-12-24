@@ -271,6 +271,10 @@ impl Scanner {
                 key = parent(k);
             }
         }
+        // A walk goes by the list it started with.
+        if old != new {
+            lock(&self.state).queue.start_over();
+        }
     }
 
     /// Folders to leave out, as cache keys. They may be written as host paths
@@ -600,6 +604,10 @@ impl Scanner {
     fn walk_one(&self, key: &str, job: &Job, cancel: &Cancel, meter: &mut Meter) {
         let started = unix_time() as i64;
         let excluded = lock(&self.excluded).clone();
+        if excluded.iter().any(|e| below(e, key)) {
+            lock(&self.state).queue.current = None; // it was not when it was queued
+            return;
+        }
         let mut index = lock(&self.index);
         let share = if job.kind == Kind::Background { Share::Background } else { Share::Cpu(&self.cpu) };
         let found = Walk {
@@ -626,12 +634,14 @@ impl Scanner {
             Err(walk::Failure::Gone) => Some(vec![Node { unreadable: 1, dirs: 1, ..Node::default() }]),
         };
         // Given up on as it finished, it still is: folders in it may have been
-        // queued since.
+        // queued since, or left out, which is settled with the cache locked.
+        let roots = self.root_keys();
+        let mut cache = lock(&self.cache);
         let nodes = nodes.filter(|_| !cancel.is_set());
         if let Some(nodes) = &nodes {
-            let roots = self.root_keys();
-            lock(&self.cache).store(key, nodes, started, &roots);
+            cache.store(key, nodes, started, &roots);
         }
+        drop(cache);
         let mut s = lock(&self.state);
         if nodes.is_some() {
             s.updated_at = Some(unix_time());

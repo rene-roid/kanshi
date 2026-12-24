@@ -125,6 +125,39 @@ fn only_what_a_walk_would_reach_can_be_listed() {
 }
 
 #[test]
+fn what_is_left_out_can_change_during_a_walk() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    for i in 0..3000 {
+        disk.file(&format!("a/many/{i}"), 1);
+    }
+    disk.file("a/secret/x", 900_000);
+    let mut cfg = config(disk.path(), &home);
+    let mut exclude = |folder: &str, cpu| {
+        cfg.settings.storage_exclude = vec![disk.path().join(folder).to_string_lossy().into()];
+        cfg.settings.storage_cpu = cpu;
+        cfg.clone()
+    };
+    let mut without = exclude("a/secret", 100.0);
+    without.storage_cache = Some(home.path().join("another/sizes"));
+    let right = settled(&scanner(&without), "").size;
+
+    // Slow enough to still be at it.
+    let s = scanner(&exclude("none", 1.0));
+    s.list(0, "").unwrap();
+    eventually("the walk to start", || s.status().current.is_some());
+    s.configure(&exclude("a/secret", 100.0).settings);
+    assert_eq!(settled(&s, "").size, right);
+
+    s.configure(&exclude("none", 1.0).settings);
+    s.list(0, "").unwrap();
+    eventually("the walk to start", || s.status().current.is_some());
+    s.configure(&exclude("a", 100.0).settings);
+    drained(&s);
+    let key = roots::key(&disk.path().join("a").to_string_lossy());
+    assert_eq!(lock(&s.cache).get(&key), None, "it was measured all the same");
+}
+
+#[test]
 fn sizes_are_measured_again_when_they_are_old_or_asked_for() {
     let (disk, home) = (TempDir::new(), TempDir::new());
     disk.file("a/x", 100_000);

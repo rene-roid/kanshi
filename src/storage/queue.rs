@@ -115,12 +115,26 @@ impl Queue {
         }
     }
 
-    /// Stops a background walk and puts it back, to start over later.
+    /// Has a background walk start over later.
     fn make_way(&mut self) {
-        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == Kind::Background && !c.cancel.is_set()) {
+        if self.current.as_ref().is_some_and(|c| c.job.kind == Kind::Background) {
+            self.put_back();
+        }
+    }
+
+    /// Has the walk under way start over, since what it goes by has changed.
+    pub fn start_over(&mut self) {
+        self.calls += 1;
+        self.put_back();
+    }
+
+    /// Stops the walk under way and puts it back, ahead of its kind.
+    fn put_back(&mut self) {
+        if let Some(c) = self.current.as_ref().filter(|c| !c.cancel.is_set()) {
             c.cancel.cancel();
             let (key, job) = (c.key.clone(), c.job.clone());
-            self.add_one(key, job, (2, -self.calls, 0));
+            let turn = (Kind::Urgent as u8 - job.kind as u8, -self.calls, 0);
+            self.add_one(key, job, turn);
         }
     }
 
@@ -256,6 +270,22 @@ mod tests {
         q.current.as_ref().unwrap().cancel.cancel();
         add(&mut q, Urgent, false, &["/a/b/c"]);
         assert_eq!(list(&q), ["/a/b/c u"], "one that was given up on covers nothing");
+    }
+
+    #[test]
+    fn a_walk_starts_over_ahead_of_its_kind() {
+        let mut q = Queue::default();
+        add(&mut q, Stale, true, &["/a", "/b"]);
+        q.next();
+        add(&mut q, Urgent, false, &["/c"]);
+        q.start_over();
+        assert!(q.current.as_ref().unwrap().cancel.is_set());
+        assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
+        q.start_over();
+        assert_eq!(list(&q).len(), 3, "it only does so once");
+        q.next();
+        q.start_over();
+        assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
     }
 
     #[test]
