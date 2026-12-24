@@ -73,24 +73,25 @@ impl Resolver {
     }
 
     /// Reads "label=path" or a bare path, which is labelled with itself as
-    /// seen from the host. Inside a container, a host path that does not exist
-    /// there is looked up under the host root instead, so an old "/mnt/data"
-    /// entry keeps working after its dedicated volume is gone.
+    /// seen from the host. A folder there is comes first, since its name can
+    /// have a = in it too.
     fn explicit(&self, entry: &str) -> Root {
         let (label, path) = match entry.split_once('=') {
+            _ if self.find(entry).is_some() => ("", entry),
             Some((label, path)) if !path.is_empty() => (label, path),
             Some((path, _)) => ("", path),
             None => ("", entry),
         };
-        let mut path = path.to_string();
-        if !self.host_root.is_empty() && !within(&self.host_root, &path) && !Path::new(&path).is_dir() {
-            let hosted = format!("{}{path}", self.host_root);
-            if Path::new(&hosted).is_dir() {
-                path = hosted;
-            }
-        }
+        let path = self.find(path).unwrap_or_else(|| path.to_string());
         let label = if label.is_empty() { self.host_path(&path).to_string() } else { label.to_string() };
         Root { label, path }
+    }
+
+    /// Where a folder can be read. Inside a container, a host path that does
+    /// not exist there is looked up under the host root instead, so an old
+    /// "/mnt/data" entry keeps working after its dedicated volume is gone.
+    fn find(&self, path: &str) -> Option<String> {
+        [path.to_string(), self.container_path(path)].into_iter().find(|p| Path::new(p).is_dir())
     }
 
     /// Strips the host root, turning "/hostfs/mnt/data" into "/mnt/data".
@@ -488,6 +489,17 @@ mod tests {
         link("srv/real", "relative");
         assert_eq!(r.followed(&format!("{host}/relative/x")), dir.path().join("srv/real/x"));
         assert_eq!(r.followed(&format!("{host}/data/x")), Path::new("/srv/real/x"));
+    }
+
+    #[test]
+    fn a_folder_can_have_an_equals_sign_in_its_name() {
+        let dir = crate::testing::TempDir::new();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir_all(path("a=b")).unwrap();
+        let spec = vec![path("a=b"), format!("Films={}", path("a=b/gone"))];
+        let r = Resolver::new(spec, String::new());
+        let root = |label: String, path: String| Root { label, path };
+        assert_eq!(*r.roots(), [root(path("a=b"), path("a=b")), root("Films".into(), path("a=b/gone"))]);
     }
 
     #[cfg(target_os = "linux")]
