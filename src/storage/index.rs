@@ -497,19 +497,21 @@ mod tests {
     fn an_index_replaces_the_ones_inside_it() {
         let dir = TempDir::new();
         let mut store = Store::new(&dir.path().join("cache"));
-        write(&mut store, "/a/b", 600);
-        write(&mut store, "/ab", 600);
+        let keys = ["/a", "/a/b", "/ab"].map(|k| k.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let [a, inside, beside] = keys.each_ref().map(String::as_str);
+        write(&mut store, inside, 600);
+        write(&mut store, beside, 600);
         fs::write(store.dir.join("tmp-123"), "left by a crash").unwrap();
         fs::write(store.dir.join("0000000000000000.idx"), "KIDX").unwrap();
         fs::write(store.dir.join("notes.txt"), "somebody else's").unwrap();
         store.tidied = false;
-        write(&mut store, "/a", 600);
-        assert!(store.open("/a/b", 7, NOW).is_none() && store.open("/ab", 7, NOW).is_some());
+        write(&mut store, a, 600);
+        assert!(store.open(inside, 7, NOW).is_none() && store.open(beside, 7, NOW).is_some());
         assert_eq!(fs::read_dir(&store.dir).unwrap().count(), 3);
 
-        write(&mut store, "/a", 10);
-        assert!(store.open("/a", 7, NOW).is_none(), "not worth one any more");
-        drop(store.create(head("/ab"), NOW));
-        assert!(store.open("/ab", 7, NOW).is_some(), "a walk given up on changes nothing");
+        write(&mut store, a, 10);
+        assert!(store.open(a, 7, NOW).is_none(), "not worth one any more");
+        drop(store.create(head(beside), NOW));
+        assert!(store.open(beside, 7, NOW).is_some(), "a walk given up on changes nothing");
     }
 }

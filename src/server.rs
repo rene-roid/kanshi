@@ -562,7 +562,6 @@ impl Server {
 mod tests {
     use std::io::{Read, Write};
     use std::net::{IpAddr, TcpStream};
-    use std::path::Path;
 
     use serde_json::Value;
 
@@ -594,7 +593,8 @@ mod tests {
         cfg.storage_cache = None;
         cfg.host_root.clear();
         cfg.history_dir = Some(dir.path().join("history"));
-        cfg.docker_host = "tcp://127.0.0.1:1".into();
+        // Not a closed port: Windows takes two seconds to find one refused.
+        cfg.docker_host = if cfg!(windows) { "npipe:////./pipe/kanshi-none" } else { "tcp://127.0.0.1:1" }.into();
         cfg.settings.access = "local".into();
         cfg.settings.poll = Duration::from_secs(1);
         adjust(&mut cfg);
@@ -831,7 +831,8 @@ mod tests {
         assert_eq!(b.post("/api/history", r#"{"days":7}"#).0, 200);
         assert!(points(&b) >= 2, "what was there is there again");
 
-        let b = bench(|c| c.history_dir = Some(Path::new("/dev/null/history").into()));
+        // There can be no folder inside a file.
+        let b = bench(|c| c.history_dir = Some(std::env::current_exe().unwrap().join("history")));
         assert!(b.get("/api/settings")["history_error"].is_string());
         assert_eq!(b.post("/api/history", r#"{"days":7}"#).0, 500);
     }
