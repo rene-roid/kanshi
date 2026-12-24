@@ -386,6 +386,7 @@ impl Server {
         let old = lock(&self.live.settings).clone();
         let mut new = old.clone();
         let mut save: Vec<(&str, String)> = Vec::new();
+        let mut listen = None;
         let bad = |why: String| Err(Response::error(400, why));
 
         if let Some(days) = c.history_days {
@@ -423,7 +424,6 @@ impl Server {
             save.push(("KANSHI_STORAGE_EXCLUDE", folders.join(",")));
             new.storage_exclude = folders;
         }
-        // Last, since it is the one that can go wrong with the rest in order.
         if let Some(spec) = c.access {
             let mode = Mode::parse(&spec).map_err(|e| Response::error(400, e))?;
             if old.access_source == Source::Flag {
@@ -436,17 +436,40 @@ impl Server {
                 r.status = 409;
                 return Err(r);
             }
-            self.listeners.apply(mode.clone()).map_err(|e| Response::error(500, e))?;
             new.access = mode.to_string();
             new.access_source = Source::Dashboard;
             save.push(("KANSHI_ACCESS", new.access.clone()));
+            listen = Some(mode);
         }
         if save.is_empty() {
             return Ok(None);
         }
 
-        if new.history_days != old.history_days {
-            self.set_history(new.history_days)?;
+        // First the two that can go wrong, so that either everything is
+        // changed or nothing is.
+        let days = new.history_days;
+        let mut opened = None;
+        if days > 0.0 && lock(&self.live.history).store.is_none() && days != old.history_days {
+            let h = open_history(&self.cfg, days);
+            if let Some(e) = h.error {
+                return Err(Response::error(500, format!("could not turn history on: {e}")));
+            }
+            opened = Some(h);
+        }
+        if let Some(mode) = listen {
+            self.listeners.apply(mode).map_err(|e| Response::error(500, e))?;
+        }
+        if days != old.history_days {
+            let mut h = lock(&self.live.history);
+            if let Some(new) = opened {
+                *h = new;
+            } else if days <= 0.0 {
+                // What there is stays on the disk, and is there again when it
+                // is turned back on.
+                *h = History::default();
+            } else if let Some(store) = &mut h.store {
+                store.set_days(days, unix_time() as i64);
+            }
         }
         *lock(&self.live.settings) = new.clone();
         if (new.storage_cpu, new.storage_refresh) != (old.storage_cpu, old.storage_refresh)
@@ -466,23 +489,6 @@ impl Server {
             log!("warning: could not save {}: {e}", file.display());
             format!("Applied, but not saved: {e}")
         }))
-    }
-
-    /// Turning it off leaves what there is on the disk, and it is there again
-    /// when it is turned back on.
-    fn set_history(&self, days: f64) -> Result<(), Response> {
-        let mut h = lock(&self.live.history);
-        match &mut h.store {
-            Some(store) if days > 0.0 => store.set_days(days, unix_time() as i64),
-            _ => {
-                let new = open_history(&self.cfg, days);
-                if let Some(e) = new.error {
-                    return Err(Response::error(500, format!("could not turn history on: {e}")));
-                }
-                *h = new;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -790,6 +796,17 @@ mod tests {
             assert_eq!(b.post("/api/settings", bad).0, 400, "{bad}");
         }
         assert_eq!((b.saved(), b.get("/api/settings")), (saved, after));
+    }
+
+    #[test]
+    fn a_change_that_fails_changes_nothing() {
+        let b = bench(|c| c.history_dir = c.history_dir.as_ref().map(|d| d.with_file_name("disk/folder/file")));
+        let before = b.get("/api/settings");
+        assert!(before["history_error"].is_string());
+        let (status, why) = b.post("/api/settings", r#"{"access":"tailscale","history_days":7,"storage_cpu":50}"#);
+        assert!(status == 500 && why.contains("history"), "{why}");
+        assert_eq!(b.get("/api/settings"), before);
+        assert!(b.saved().is_empty());
     }
 
     #[test]
