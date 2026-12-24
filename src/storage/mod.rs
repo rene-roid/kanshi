@@ -279,10 +279,13 @@ impl Scanner {
     }
 
     /// Folders to leave out, as cache keys. They may be written as host paths
-    /// or, in a container, as the paths it sees.
+    /// or, in a container, as the paths it sees. A walk never follows a link,
+    /// so it only comes to what one leads to under its own name.
     fn excluded_keys(&self, paths: &[String]) -> Vec<String> {
         let keys = paths.iter().map(|p| roots::key(p));
         let mut out: Vec<String> = keys.flat_map(|p| [roots::key(&self.roots.container_path(&p)), p]).collect();
+        #[cfg(target_os = "linux")]
+        out.extend(paths.iter().map(|p| roots::key(&self.roots.followed(p).to_string_lossy())));
         out.sort();
         out.dedup();
         out

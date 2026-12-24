@@ -111,6 +111,41 @@ impl Resolver {
         }
         format!("{}{path}", self.host_root)
     }
+
+    /// Where a host path leads with the links in it followed. In a container
+    /// the kernel cannot be asked: what a link points to is a place on the
+    /// host, and it would look for it in the container.
+    #[cfg(target_os = "linux")]
+    pub fn followed(&self, path: &str) -> PathBuf {
+        let top = Path::new(if self.host_root.is_empty() { "/" } else { &self.host_root });
+        let names = |p: &Path| -> Vec<_> {
+            let names = p.components().filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir));
+            names.map(|c| c.as_os_str().to_owned()).rev().collect()
+        };
+        let far = far_mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+        let (mut out, mut left, mut links) = (top.to_path_buf(), names(Path::new(self.host_path(path))), 0);
+        while let Some(name) = left.pop() {
+            if name == ".." {
+                if out != top {
+                    out.pop();
+                }
+                continue;
+            }
+            out.push(name);
+            if links < 40
+                && !far.iter().any(|m| out.starts_with(m))
+                && let Ok(to) = std::fs::read_link(&out)
+            {
+                links += 1;
+                out.pop();
+                if to.is_absolute() {
+                    out = top.to_path_buf();
+                }
+                left.extend(names(&to));
+            }
+        }
+        out
+    }
 }
 
 /// Whether `path` is `dir` itself or somewhere below it, compared the way the
@@ -244,6 +279,20 @@ mod linux {
             })
             .map(|(point, _)| point)
             .collect()
+    }
+
+    /// Where looking anything up may take for ever, with a server gone.
+    pub fn far_mounts(mountinfo: &str) -> Vec<String> {
+        let far = |kind: &str| {
+            let known = ["9p", "afs", "autofs", "ceph", "cifs", "smb3"];
+            kind.starts_with("nfs") || kind.starts_with("fuse") || known.contains(&kind)
+        };
+        let points = mountinfo.lines().filter_map(|line| {
+            let (pre, post) = line.split_once(" - ")?;
+            let point = pre.split(' ').nth(4)?;
+            far(post.split(' ').next()?).then(|| unescape(point))
+        });
+        points.collect()
     }
 
     /// Reverses mountinfo's octal escapes ("\040" is a space).
@@ -407,6 +456,38 @@ mod tests {
 ";
         assert_eq!(mounts_under("/mnt", info), ["/mnt", "/mnt/data", "/mnt/nas", "/mnt/usb drive"]);
         assert_eq!(mounts_under("/hostfs/mnt", info), ["/hostfs/mnt/data"]);
+        assert_eq!(far_mounts(info), ["/mnt/nas"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_lead_to_where_they_do_on_the_host() {
+        use std::os::unix::fs::symlink;
+        let dir = crate::testing::TempDir::new();
+        let host = dir.path().to_str().unwrap().to_string();
+        std::fs::create_dir_all(dir.path().join("srv/real/x")).unwrap();
+        let link = |to: &str, name: &str| symlink(to, dir.path().join(name)).unwrap();
+        link("/srv/real", "data");
+        link("../../data/x", "srv/x");
+        link("circle", "circle");
+        let r = Resolver::new(vec![], host.clone());
+        for (path, leads) in [
+            ("/data", "srv/real"),
+            ("/data/x/gone/..", "srv/real/x"),
+            ("/srv/x", "srv/real/x"),
+            ("/srv/real", "srv/real"),
+            ("/circle/x", "circle/x"),
+            ("/", ""),
+        ] {
+            assert_eq!(r.followed(path), dir.path().join(leads), "{path}");
+        }
+        assert_eq!(r.followed(&format!("{host}/data/x")), dir.path().join("srv/real/x"));
+
+        // Without a host root that link means /srv/real.
+        let r = Resolver::new(vec![], String::new());
+        link("srv/real", "relative");
+        assert_eq!(r.followed(&format!("{host}/relative/x")), dir.path().join("srv/real/x"));
+        assert_eq!(r.followed(&format!("{host}/data/x")), Path::new("/srv/real/x"));
     }
 
     #[cfg(target_os = "linux")]

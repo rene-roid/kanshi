@@ -124,6 +124,19 @@ fn only_what_a_walk_would_reach_can_be_listed() {
     assert_eq!(settled(&s, "a").dirs.len(), 2);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_left_out_can_be_written_with_a_link() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("real/a/x", 5000);
+    disk.file("real/secret/x", 5000);
+    let link = disk.path().join("link");
+    std::os::unix::fs::symlink("real", &link).unwrap();
+    let mut cfg = config(&link, &home);
+    cfg.settings.storage_exclude = vec![link.join("secret").to_string_lossy().into()];
+    assert_eq!(dir_names(&settled(&scanner(&cfg), "")), ["a"]);
+}
+
 #[test]
 fn what_is_left_out_can_change_during_a_walk() {
     let (disk, home) = (TempDir::new(), TempDir::new());
