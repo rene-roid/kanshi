@@ -148,7 +148,7 @@ main { max-width: var(--page-max); margin: 0 auto; padding: 12px var(--pad-r) 28
 }
 
 /* ── Meters ──────────────────────────────────────────────────────────────── */
-.meters { display: grid; gap: 13px; }
+.meters { display: grid; grid-template-columns: minmax(0, 1fr); gap: 13px; }
 .meter-head {
   display: flex; justify-content: space-between; align-items: baseline;
   gap: 8px; margin-bottom: 5px; font-size: 13px;
