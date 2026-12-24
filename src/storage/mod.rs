@@ -280,8 +280,8 @@ impl Scanner {
     /// Folders to leave out, as cache keys. They may be written as host paths
     /// or, in a container, as the paths it sees.
     fn excluded_keys(&self, paths: &[String]) -> Vec<String> {
-        let mut out: Vec<String> =
-            paths.iter().flat_map(|p| [roots::key(p), roots::key(&self.roots.container_path(p))]).collect();
+        let keys = paths.iter().map(|p| roots::key(p));
+        let mut out: Vec<String> = keys.flat_map(|p| [roots::key(&self.roots.container_path(&p)), p]).collect();
         out.sort();
         out.dedup();
         out
@@ -311,7 +311,7 @@ impl Scanner {
         let real = list.iter().map(|r| {
             // Windows would answer with a \\?\ path, and its links are
             // followed by whatever opens them.
-            let real = if cfg!(windows) { r.path.clone().into() } else { fs::canonicalize(&r.path).ok()? };
+            let real = if cfg!(windows) { roots::clean(&r.path) } else { fs::canonicalize(&r.path).ok()? };
             Path::is_dir(&real).then(|| RootDir { label: r.label.clone(), path: r.path.clone(), real })
         });
         real.flatten().collect() // one that is not mounted is left out

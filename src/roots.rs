@@ -6,7 +6,7 @@
 //! user's profile folder and every other fixed drive. Explicit entries replace
 //! that, and the word "auto" mixes the defaults back in.
 
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -98,9 +98,9 @@ impl Resolver {
         if self.host_root.is_empty() || !within(&self.host_root, path) {
             return path;
         }
-        match &path[self.host_root.len()..] {
-            "" => "/",
-            rest => rest,
+        match path.get(self.host_root.len()..) {
+            Some("") => "/",
+            rest => rest.unwrap_or(path),
         }
     }
 
@@ -123,11 +123,26 @@ pub fn within(dir: &str, path: &str) -> bool {
     }
 }
 
-/// Normalises a path for comparison: no doubled or trailing separators, and on
-/// Windows lower case, since NTFS treats C:\Users and c:\users as one folder.
+/// A path without doubled or trailing separators, and with every ".." worked
+/// out.
+pub fn clean(path: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::ParentDir if out.file_name().is_some() => {
+                out.pop();
+            }
+            Component::ParentDir if out.has_root() => {} // there is nothing above
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Normalises a path for comparison: clean, and on Windows lower case, since
+/// NTFS treats C:\Users and c:\users as one folder.
 pub fn key(path: &str) -> String {
-    let p: std::path::PathBuf = Path::new(path).components().collect();
-    let p = p.to_string_lossy().into_owned();
+    let p = clean(path).to_string_lossy().into_owned();
     if cfg!(windows) { p.to_lowercase().replace('/', "\\") } else { p }
 }
 
@@ -334,6 +349,24 @@ mod tests {
         assert!(within(&a, &a) && within(&a, &format!("{a}{sep}b{sep}c")) && within(base, &a));
         assert!(!within(&format!("{a}{sep}b"), &a) && !within(&a, &format!("{a}x{sep}b")));
         assert_eq!(cfg!(windows), within(&a.to_uppercase(), &a));
+    }
+
+    #[test]
+    fn paths_are_written_one_way() {
+        let base = if cfg!(windows) { "c:/" } else { "/" };
+        for (path, clean) in [
+            ("a//b/", "a/b"),
+            ("a/./b/.", "a/b"),
+            ("x/../a/y/z/../../b", "a/b"),
+            ("../../a", "a"),
+            ("a/..", ""),
+            ("a/..b", "a/..b"),
+        ] {
+            let clean = format!("{base}{clean}").replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(key(&format!("{base}{path}")), clean);
+        }
+        let up = Path::new("..").join("..").join("a");
+        assert_eq!(key("../../b/../a"), up.to_str().unwrap());
     }
 
     #[test]
