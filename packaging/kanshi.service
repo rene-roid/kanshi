@@ -4,10 +4,10 @@
 #   sudo install -m 644 kanshi.service /etc/systemd/system/kanshi.service
 #   sudo systemctl enable --now kanshi
 #
-# Settings go in /var/lib/kanshi/kanshi.env (see .env.example). The service
-# can write that file itself, so a network change made from the dashboard on
-# this machine is kept across restarts. Environment= lines in a drop-in
-# (sudo systemctl edit kanshi) work too, and take precedence.
+# Settings go in /var/lib/kanshi/kanshi.env (see .env.example), or in
+# Environment= lines in a drop-in (sudo systemctl edit kanshi), which take
+# precedence. What is changed in the dashboard's Settings is saved next to that
+# file, in dashboard.env, and wins over both.
 [Unit]
 Description=kanshi dashboard
 Documentation=https://github.com/rene-roid/kanshi
@@ -21,8 +21,7 @@ Environment=KANSHI_CONFIG=%S/kanshi/kanshi.env
 # The folder size cache, so a restart does not walk the disk again.
 CacheDirectory=kanshi
 Environment=KANSHI_STORAGE_CACHE=%C/kanshi/storage.cache
-# History, when KANSHI_HISTORY_DAYS turns it on. State rather than cache: it
-# cannot be measured again.
+# The history is state rather than cache: it cannot be measured again.
 Environment=KANSHI_HISTORY_DIR=%S/kanshi/history
 Restart=on-failure
 RestartSec=5
@@ -46,10 +45,12 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 
-# Same budget the container gets.
-Environment=GOMAXPROCS=2 GOMEMLIMIT=80MiB
+# Same budget the container gets. Most of the memory is what the kernel keeps
+# in mind of the files a walk has looked at, which kanshi has dropped before it
+# reaches the limit. That takes a limit without swap.
 CPUQuota=100%
-MemoryMax=256M
+MemoryMax=64M
+MemorySwapMax=0
 
 [Install]
 WantedBy=multi-user.target

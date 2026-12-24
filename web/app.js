@@ -877,8 +877,7 @@
   }
 
   /* ── history timeline ───────────────────────────────────────────────── */
-  // Only shown while the server keeps history (the History button in the
-  // footer, or KANSHI_HISTORY_DAYS). The chart is CPU and RAM over the chosen
+  // Only shown while the server keeps history. The chart is CPU and RAM over the chosen
   // range; picking a moment on it re-renders the processor, memory and
   // container cards from that record. The storage map has no history and
   // stays live.
@@ -916,7 +915,6 @@
     let h;
     try { h = await getJSON("/api/history?from=" + from + "&to=" + to + "&n=" + n); } catch (e) { return false; }
     if (token !== tlLoad) return true;
-    histInfo = h;
     $("#timeline").hidden = !h.enabled;
     if (!h.enabled) {
       // Turned off while looking back: there is nothing left to look at.
@@ -927,9 +925,12 @@
     tl.points = h.points;
     tl.interval = h.interval;
     tl.step = Math.max(h.interval, tl.range / n);
-    // A range longer than anything that is kept would only be empty space.
+    // A range is offered once the one before it no longer shows everything
+    // there is; until then it would only add empty space.
+    let shorter = 0;
     $("#tl-range").querySelectorAll(".chip").forEach((c) => {
-      c.hidden = +c.dataset.range > h.retention && +c.dataset.range > 3600;
+      c.hidden = shorter >= 3600 && shorter > h.last - h.first && !c.classList.contains("is-on");
+      shorter = +c.dataset.range;
     });
     $("#tl-from").textContent = rangeLabel();
     drawTimeline();
@@ -954,6 +955,7 @@
   function drawTimeline() {
     tl.w = Math.max(100, Math.round(tlSvg.getBoundingClientRect().width));
     tlSvg.setAttribute("height", TL_H);
+    hovered = -1;
     const grid = [100, 50, 0].map((v) => {
       const y = ty(v).toFixed(1);
       return '<line class="' + (v ? "grid" : "base") + '" x1="' + TL_LEFT + '" x2="' + tl.w + '" y1="' + y + '" y2="' + y + '"/>' +
@@ -1001,7 +1003,9 @@
     return row;
   }
 
+  let hovered = -1;
   function showHover(i) {
+    hovered = i;
     const g = tlSvg.querySelector(".hover"), tip = $("#tl-tip");
     if (i < 0) { g.setAttribute("visibility", "hidden"); tip.hidden = true; return; }
     const p = tl.points[i], x = tx(p[0]);
@@ -1026,7 +1030,9 @@
   tlSvg.addEventListener("pointermove", (ev) => showHover(nearestPoint(ev.clientX)));
   tlSvg.addEventListener("pointerleave", () => showHover(-1));
   tlSvg.addEventListener("click", (ev) => {
-    const i = nearestPoint(ev.clientX);
+    // What the readout shows is what opens: a click comes rounded to a pixel,
+    // and that can be ten minutes away.
+    const i = hovered >= 0 && hovered < tl.points.length ? hovered : nearestPoint(ev.clientX);
     if (i >= 0) pick(tl.points[i][0], 0);
     // An SVG is not focused by a click, and the arrow keys step from here.
     tlSvg.focus({ preventScroll: true });
@@ -1112,64 +1118,6 @@
   }, 30000);
   renderTimelineStatus();
 
-  /* ── history setting ────────────────────────────────────────────────── */
-  // Whether kanshi keeps history at all. Like the network setting, the server
-  // decides whether this page may change it (only from this computer, and only
-  // when the environment does not pin it); the dialog shows what it was told.
-  let histInfo = null;
-  const DAY_CHOICES = [1, 7, 30];
-
-  function renderHistoryDialog() {
-    const st = histInfo;
-    $("#hist-on").checked = st.enabled;
-    // A value set by hand in kanshi.env is offered as it is, not rounded.
-    const choices = DAY_CHOICES.indexOf(st.days) >= 0 ? DAY_CHOICES : DAY_CHOICES.concat([st.days]).sort((a, b) => a - b);
-    $("#hist-days").innerHTML = choices.map((d) =>
-      '<option value="' + d + '"' + (d === st.days ? " selected" : "") + ">" + plural(d, "day") + "</option>").join("");
-    $("#hist-days").disabled = !st.enabled;
-    $("#hist-cost").textContent = "While it is on, kanshi takes a reading every " + st.every +
-      " s around the clock instead of resting when no page is open, and keeps a few MB a day on disk.";
-    $("#hist-opts").disabled = !st.editable;
-    $("#hist-save").hidden = !st.editable;
-    $("#hist-reason").textContent = st.editable ? "" : st.reason || "";
-  }
-  $("#hist-on").addEventListener("change", () => { $("#hist-days").disabled = !$("#hist-on").checked; });
-
-  // History and Network are one dialog underneath: read the setting, show it,
-  // post a change. load resolves to the setting, or null when unreachable.
-  function settingDialog(id, url, load, render, body, saved) {
-    const err = $("#" + id + "-err");
-    $("#" + id + "-open").addEventListener("click", async () => {
-      err.textContent = "";
-      if (await load()) render();
-      else {
-        err.textContent = "Could not reach kanshi. Try again.";
-        $("#" + id + "-opts").disabled = true;
-        $("#" + id + "-save").hidden = true;
-      }
-      $("#" + id + "-dlg").showModal();
-    });
-    $("#" + id + "-save").addEventListener("click", async () => {
-      err.textContent = "";
-      try {
-        const st = await getJSON(url, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Kanshi": "1" },
-          body: JSON.stringify(body()),
-        });
-        saved(st);
-        render();
-        if (st.reason) err.textContent = st.reason;
-      } catch (e) {
-        err.textContent = "Could not change it: " + e.message;
-      }
-    });
-  }
-
-  settingDialog("hist", "/api/history", async () => (await loadTimeline()) && histInfo, renderHistoryDialog,
-    () => ({ days: $("#hist-on").checked ? +$("#hist-days").value : 0 }),
-    (st) => { histInfo = st; loadTimeline(); });
-
   /* ── live stream ────────────────────────────────────────────────────── */
   let source = null, retry = 1000, retryTimer = null, skewSeen = false;
   // A connection can die without onerror (a NAT drops it, a phone wakes from
@@ -1178,7 +1126,11 @@
   let pollMs = 5000, staleTimer = null;
   function armStale() {
     clearTimeout(staleTimer);
-    staleTimer = setTimeout(() => { setConn("down", "stale"); connect(); }, pollMs * 3);
+    staleTimer = setTimeout(async () => {
+      setConn("down", "stale");
+      await loadConfig();   // or somebody made the updates come further apart
+      connect();
+    }, Math.max(pollMs * 3, 6000));
   }
   function setConn(state, text) {
     const el = $("#conn");
@@ -1251,41 +1203,67 @@
     loadPage();
   });
 
-  /* ── network access ─────────────────────────────────────────────────── */
-  // Who else can open the dashboard. The server decides whether this page may
-  // change it (only from this computer, and only when no flag or environment
-  // variable pins it); the dialog just shows what it was told.
-  let appVersion = "";
-  let access = null;
+  /* ── settings ───────────────────────────────────────────────────────── */
+  // Everything that can be changed while kanshi runs. The server decides
+  // whether this page may, by where it was opened from; the dialog shows what
+  // it was told.
+  let appVersion = "", settings = null;
+  let keepDays = 30;   // what turning history back on goes back to
   const KIND = { local: "This computer", lan: "Local network", tailscale: "Tailscale", custom: "Address", other: "Other" };
-  const dlg = $("#access-dlg");
-  const box = (name) => $("#access-opts").querySelector('input[name="' + name + '"]');
+  const dlg = $("#set-dlg");
+  const box = (name) => $("#set-access").querySelector('input[name="' + name + '"]');
+  // Shown inside somebody else's page, a click on Save may be one they steered
+  // here, so that takes a tab of its own.
+  const framed = window.top !== window.self;
 
   function renderAccessLine() {
-    if (!access || !access.links) return;
-    const others = access.links.filter((l) => l.kind !== "local");
+    const others = settings.access.links.filter((l) => l.kind !== "local");
     $("#access-line").textContent = others.length
       ? "Also reachable at " + others.map((l) => l.url.replace(/^http:\/\//, "") + " (" + (KIND[l.kind] || l.kind) + ")").join(" · ")
       : "Only reachable from this computer.";
   }
 
-  function renderAccessDialog() {
-    const tokens = (access.mode || "local").split(",");
-    const all = tokens.indexOf("all") >= 0;
+  // The usual values, and the current one if it is something else.
+  function fillSelect(id, usual, current, label) {
+    const values = usual.indexOf(current) >= 0 ? usual : usual.concat([current]).sort((a, b) => a - b);
+    $(id).innerHTML = values.map((v) =>
+      '<option value="' + v + '"' + (v === current ? " selected" : "") + ">" + escapeHtml(label(v)) + "</option>").join("");
+  }
+
+  const modeTokens = () => (settings.access.mode || "local").split(",");
+  // Explicit addresses have no checkbox; they are kept as they are.
+  const extraAddresses = () => modeTokens().filter((t) => ["local", "lan", "tailscale", "all"].indexOf(t) < 0);
+
+  function renderSettings() {
+    const st = settings, editable = st.editable && !framed;
+    $("#set-reason").textContent = framed ? "Open kanshi in its own tab to change these."
+      : !st.editable ? st.reason
+      : !st.saves ? "Kanshi has no folder to save to here, so what you change lasts until it restarts." : "";
+    ["access", "history", "storage", "live"].forEach((n) => { $("#set-" + n).disabled = !editable; });
+    $("#set-save").hidden = !editable;
+
+    const tokens = modeTokens(), all = tokens.indexOf("all") >= 0, extra = extraAddresses();
     box("all").checked = all;
     box("lan").checked = all || tokens.indexOf("lan") >= 0;
     box("tailscale").checked = all || tokens.indexOf("tailscale") >= 0;
     syncAccessBoxes();
-    // Explicit addresses have no checkbox; they are kept as they are.
-    const extra = tokens.filter((t) => ["local", "lan", "tailscale", "all"].indexOf(t) < 0);
+    $("#set-access").disabled = !editable || !st.access.editable;
+    $("#access-reason").textContent = editable && !st.access.editable ? st.access.reason : "";
     $("#access-extra").hidden = !extra.length;
-    $("#access-extra").textContent = extra.length ? "Also listening on " + extra.join(", ") + " (set in the config)." : "";
-    $("#access-opts").disabled = !access.editable;
-    $("#access-save").hidden = !access.editable;
-    $("#access-reason").textContent = access.editable ? "" : access.reason || "";
-    $("#access-links").innerHTML = access.links.map((l) =>
+    $("#access-extra").textContent = extra.length ? "Also listening on " + extra.join(", ") + "." : "";
+    $("#access-links").innerHTML = st.access.links.map((l) =>
       '<li><span class="k">' + escapeHtml(KIND[l.kind] || l.kind) + '</span><a href="' + escapeHtml(l.url) +
       '" target="_blank" rel="noopener">' + escapeHtml(l.url) + "</a></li>").join("");
+
+    $("#set-hist-on").checked = st.history_days > 0;
+    keepDays = st.history_days || keepDays;
+    fillSelect("#set-hist-days", [7, 30, 90, 365], keepDays, (d) => d === 365 ? "year" : plural(d, "day"));
+    $("#set-hist-days").disabled = !st.history_days;
+    $("#set-refresh").checked = st.storage_refresh;
+    fillSelect("#set-cpu", [5, 10, 20, 50, 100], st.storage_cpu, (v) => v === 100 ? "one whole core" : v + "% of a core");
+    $("#set-exclude").value = st.storage_exclude.join("\n");
+    fillSelect("#set-poll", [1, 2, 5, 10, 30, 60], st.poll_interval, (v) => v === 60 ? "minute" : plural(v, "second"));
+    if (st.history_error) $("#set-err").textContent = "History is not being kept: " + st.history_error;
   }
 
   // "Every network" already includes the other two, so they are shown ticked
@@ -1301,25 +1279,85 @@
     if (!box("all").checked) { box("lan").checked = false; box("tailscale").checked = false; }
     syncAccessBoxes();
   });
+  $("#set-hist-on").addEventListener("change", () => { $("#set-hist-days").disabled = !$("#set-hist-on").checked; });
 
-  async function loadAccess() {
-    try { access = await getJSON("/api/access"); } catch (err) { return null; }
-    renderAccessLine();
-    if (dlg.open) renderAccessDialog();
-    return access;
+  // Only what was changed is sent: a saved setting wins over the environment
+  // from then on, and that is for the person to decide one by one.
+  function changedSettings() {
+    const st = settings, out = {};
+    const put = (key, now, was) => { if (String(now) !== String(was)) out[key] = now; };
+    const picked = box("all").checked ? ["all"] : ["lan", "tailscale"].filter((n) => box(n).checked).concat(extraAddresses());
+    if (st.access.editable) put("access", picked.join(",") || "local", st.access.mode || "local");
+    put("history_days", $("#set-hist-on").checked ? +$("#set-hist-days").value : 0, st.history_days);
+    put("storage_refresh", $("#set-refresh").checked, st.storage_refresh);
+    put("storage_cpu", +$("#set-cpu").value, st.storage_cpu);
+    put("storage_exclude", $("#set-exclude").value.split("\n").map((l) => l.trim()).filter(Boolean), st.storage_exclude);
+    put("poll_interval", +$("#set-poll").value, st.poll_interval);
+    return out;
   }
 
-  settingDialog("access", "/api/access", loadAccess, renderAccessDialog, () => {
-    const extra = (access.mode || "").split(",").filter((t) => ["local", "lan", "tailscale", "all", ""].indexOf(t) < 0);
-    const picked = box("all").checked ? ["all"] : ["lan", "tailscale"].filter((n) => box(n).checked);
-    return { mode: picked.concat(box("all").checked ? [] : extra).join(",") || "local" };
-  }, (st) => { access = st; renderAccessLine(); });
+  async function postSettings(body) {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Kanshi": "1" },
+      body: JSON.stringify(body),
+    });
+    const text = (await res.text()).trim();
+    if (res.ok) return JSON.parse(text);
+    let ask = null;
+    try { ask = JSON.parse(text).confirm; } catch (e) { /* it is a plain message */ }
+    if (!ask) throw new Error(text || "HTTP " + res.status);
+    return confirm(ask + "\n\nChange it anyway?") ? postSettings(Object.assign({}, body, { force: true })) : null;
+  }
 
-  fetch("/api/config").then((r) => r.json()).then((c) => {
-    appVersion = c.version || "";
-    if (c.poll_interval > 0) pollMs = c.poll_interval * 1000;
-  }).catch(() => {});
-  loadAccess();
+  $("#set-open").addEventListener("click", async () => {
+    $("#set-err").textContent = $("#set-note").textContent = "";
+    if (await loadSettings()) renderSettings();
+    else {
+      $("#set-err").textContent = "Could not reach kanshi. Try again.";
+      $("#set-save").hidden = true;
+    }
+    if (!dlg.open) dlg.showModal();
+  });
+
+  $("#set-save").addEventListener("click", async () => {
+    $("#set-err").textContent = $("#set-note").textContent = "";
+    const body = changedSettings();
+    if (!Object.keys(body).length) { dlg.close(); return; }
+    $("#set-save").disabled = true;
+    try {
+      const st = await postSettings(body);
+      if (st) {
+        settings = st;
+        renderSettings();
+        renderAccessLine();
+        $("#set-note").textContent = st.note || (st.saves ? "Saved." : "Applied until kanshi restarts.");
+        pollMs = st.poll_interval * 1000;
+        armStale();
+        if ("history_days" in body) loadTimeline();
+        if ("storage_exclude" in body) loadStorage();
+      }
+    } catch (e) {
+      $("#set-err").textContent = "Could not change it: " + e.message;
+    }
+    $("#set-save").disabled = false;
+  });
+
+  async function loadSettings() {
+    try { settings = await getJSON("/api/settings"); } catch (err) { return false; }
+    renderAccessLine();
+    return true;
+  }
+
+  async function loadConfig() {
+    try {
+      const c = await getJSON("/api/config");
+      appVersion = c.version || "";
+      if (c.poll_interval > 0) pollMs = c.poll_interval * 1000;
+    } catch (e) { /* asked again when the stream goes quiet */ }
+  }
+  loadConfig();
+  loadSettings();
 
   /* ── theme toggle ───────────────────────────────────────────────────── */
   const saved = store.get("kanshi-theme");

@@ -1,25 +1,35 @@
 # Build stage. It always runs on the build machine's own architecture and
-# cross-compiles for the target, which Go does natively — so a multi-arch
-# image builds at full speed with no QEMU emulation. The module has no
-# third-party dependencies, so there is nothing to download.
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
+# cross-compiles for the target, so a multi-arch image builds at full speed
+# with no QEMU emulation. Nothing here has any C in it, so the linker that
+# comes with Rust is the only tool another architecture takes.
+FROM --platform=$BUILDPLATFORM rust:1-alpine AS build
 
-ARG TARGETOS=linux
 ARG TARGETARCH
-ARG VERSION=dev
 
 WORKDIR /src
-COPY go.mod ./
-COPY main.go main_other.go ./
-COPY internal ./internal
-COPY web ./web
+RUN case "$TARGETARCH" in \
+      amd64) arch=x86_64 ;; \
+      arm64) arch=aarch64 ;; \
+      *) echo "no build for $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    if [ "$arch" != "$(uname -m)" ]; then \
+      printf '[target.%s-unknown-linux-musl]\nlinker = "rust-lld"\n' "$arch" > /usr/local/cargo/config.toml; \
+    fi; \
+    echo "$arch-unknown-linux-musl" > /target && rustup target add "$(cat /target)"
 
-# CGO off because nothing here needs libc: /proc is read as plain files and the
-# Docker socket is a plain unix socket. That is what makes a scratch image
-# possible at all.
-ENV CGO_ENABLED=0
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath \
-      -ldflags="-s -w -X main.version=${VERSION}" -o /kanshi .
+# The dependencies on their own first: they are only built again when they
+# change, not after every edit.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
+    cargo build --release --locked --target "$(cat /target)" && rm -r src
+
+COPY build.rs ./
+COPY src ./src
+COPY web ./web
+ARG VERSION=dev
+RUN touch src/main.rs && \
+    KANSHI_VERSION=$VERSION cargo build --release --locked --target "$(cat /target)" && \
+    cp "target/$(cat /target)/release/kanshi" /kanshi
 
 # Runtime stage. The web assets are embedded in the binary, so the image is one
 # static file and nothing else — no shell, no package manager, no CVE surface.
@@ -38,19 +48,22 @@ COPY --from=build /kanshi /kanshi
 # host's drives under /hostfs/mnt on its own.
 ENV KANSHI_HOST_ROOT=/hostfs
 
-# Folder sizes are cached here so a restart does not walk the disk again. The
-# root filesystem is read-only, so this has to be a volume.
+# Folder sizes and history are kept here, so a restart does not walk the disk
+# again and an update forgets nothing. The root filesystem is read-only, so
+# this has to be a volume.
 ENV KANSHI_STORAGE_CACHE=/data/storage.cache
 ENV KANSHI_HISTORY_DIR=/data/history
-# The dashboard's Network and History switches save here.
+# What is changed in the dashboard's settings is saved next to this file.
 ENV KANSHI_CONFIG=/data/kanshi.env
 VOLUME /data
 
 EXPOSE 8100
 
 # The probe is the binary itself: a scratch image has no curl to call. It asks
-# 127.0.0.1, which is listened on in every access mode.
-HEALTHCHECK --interval=60s --timeout=5s --start-period=10s --retries=3 \
+# 127.0.0.1, which is listened on in every access mode. Starting a container
+# process costs far more than the question it asks, so after the first answer
+# it is not asked often.
+HEALTHCHECK --interval=5m --timeout=5s --start-period=30s --start-interval=2s --retries=2 \
   CMD ["/kanshi", "-healthcheck"]
 
 ENTRYPOINT ["/kanshi"]

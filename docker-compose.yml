@@ -12,6 +12,8 @@ services:
     # on the host's own LAN and Tailscale addresses.
     network_mode: host
 
+    # These are where each setting starts. What is changed in the dashboard's
+    # Settings is saved to the volume and wins over what is here.
     environment:
       # Who can open the dashboard. localhost always works; add lan, tailscale
       # (comma-separated), or all. Empty means local only.
@@ -19,13 +21,18 @@ services:
       # The older way to say the same thing, still honoured if set.
       KANSHI_HOST: "${KANSHI_HOST:-}"
       KANSHI_PORT: "${KANSHI_PORT:-8100}"
+      # Who may change settings on the page. on: this machine, and devices on
+      # its private network or the tailnet. local: only this machine. all: also
+      # through a reverse proxy, so only behind one that asks for a login. off.
+      KANSHI_SETTINGS: "${KANSHI_SETTINGS:-on}"
       # Names besides this machine's own that the dashboard answers to, e.g. a
       # reverse proxy's domain. IP addresses and *.ts.net always work.
       KANSHI_ALLOWED_HOSTS: "${KANSHI_ALLOWED_HOSTS:-}"
 
-      # Live poll cadence. Each tick is one /containers/json plus one /stats per
-      # running container, so keep this conservative.
+      # Seconds between two live readings.
       KANSHI_POLL_INTERVAL: "${KANSHI_POLL_INTERVAL:-5}"
+      # Requests to Docker at once, where a container's usage has to be asked
+      # for because its cgroup cannot be read.
       KANSHI_DOCKER_CONCURRENCY: "${KANSHI_DOCKER_CONCURRENCY:-8}"
       # Polling stops entirely once no browser has been connected this long.
       KANSHI_IDLE_TIMEOUT: "${KANSHI_IDLE_TIMEOUT:-30}"
@@ -43,23 +50,16 @@ services:
       # Share of one core, in percent, the walk may average. 100 = unthrottled.
       KANSHI_STORAGE_CPU: "${KANSHI_STORAGE_CPU:-10}"
       # on: while nobody is watching, keep folders opened in the last 14
-      # days measured, at 2% of one core, so opening them later measures
-      # nothing. Off means a disk nobody is looking at is never read.
+      # days measured, very slowly and only while the disk is quiet, so opening
+      # them later measures nothing. Off means a disk nobody is looking at is
+      # never read.
       KANSHI_STORAGE_REFRESH: "${KANSHI_STORAGE_REFRESH:-off}"
       KANSHI_TREE_DEPTH: "${KANSHI_TREE_DEPTH:-4}"
 
-      # Days of stats to keep for the history timeline. Empty means off, which
-      # lets kanshi go fully idle when nobody is looking. Any value here,
-      # 0 included, also locks the dashboard's History switch.
-      KANSHI_HISTORY_DAYS: "${KANSHI_HISTORY_DAYS:-}"
+      # Days of stats to keep for the history timeline. 0 keeps none, and lets
+      # kanshi go fully idle when nobody is looking.
+      KANSHI_HISTORY_DAYS: "${KANSHI_HISTORY_DAYS:-30}"
       KANSHI_HISTORY_INTERVAL: "${KANSHI_HISTORY_INTERVAL:-30}"
-
-      # Give the GC a budget below mem_limit so a walk on an unusually large
-      # filesystem degrades into more collection rather than an OOM kill.
-      GOMEMLIMIT: "80MiB"
-      # Two Ps is plenty for a 5s poll loop and one walk, and it keeps the Go
-      # scheduler from spreading across all four cores of a busy box.
-      GOMAXPROCS: "2"
 
     volumes:
       # Read-only on the socket is a mount flag, not an API restriction — it is
@@ -69,12 +69,11 @@ services:
       # the container started show up here too, without a restart.
       - /:/hostfs:ro,rslave
       # The folder size cache and its index, so a restart or an update does
-      # not walk the disk again, and the history when it is on.
+      # not walk the disk again, the history, and the settings changed on the
+      # page.
       - kanshi-data:/data
 
     read_only: true
-    tmpfs:
-      - /tmp:size=16m
     cap_drop: [ALL]
     # Read/traverse bypass only — it does NOT grant write bypass (that would be
     # DAC_OVERRIDE). Without it the walk cannot enter home directories (0750)
@@ -83,13 +82,15 @@ services:
     security_opt:
       - no-new-privileges:true
 
-    # Stays out of the way of everything else on a small box. Steady state is
-    # ~0.03% of one core; the ceiling is headroom for the walk.
+    # Stays out of the way of everything else on a small box: the ceiling is
+    # headroom for a walk.
     cpus: "1.0"
-    # Measured peak during a full walk of a 2 TB host is ~20 MiB of heap, and
-    # ~8 MiB at rest. The rest of this is reclaimable page cache the walk pulls
-    # in, which the kernel drops again the moment anything else wants it.
-    mem_limit: 96m
+    # Kanshi itself takes a few megabytes. The rest is what the kernel keeps in
+    # mind of the files a walk has looked at, and kanshi has it dropped before
+    # it reaches the limit. That takes a limit without swap: with it, the
+    # kernel writes kanshi out to the disk instead.
+    mem_limit: 64m
+    memswap_limit: 64m
 
     logging:
       driver: json-file
