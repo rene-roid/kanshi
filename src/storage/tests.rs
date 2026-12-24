@@ -284,8 +284,14 @@ fn folders_that_cannot_be_entered_are_counted() {
     }
     let s = scanner(&config(disk.path(), &home));
     let (l, inside) = (settled(&s, ""), settled(&s, "a/b/locked"));
+    // It lists what is in it, and that is all.
+    mode(0o444);
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    let (listed, names) = (settled(&s, "").unreadable, settled(&s, "a/b/locked").unreadable);
     mode(0o755);
     assert_eq!((l.unreadable, inside.path.as_str(), inside.partial), (1, "a/b", true));
+    assert_eq!((listed, names), (1, 1));
     s.rescan(0, "").unwrap();
     drained(&s);
     assert_eq!(settled(&s, "").unreadable, 0);

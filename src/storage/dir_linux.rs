@@ -122,14 +122,14 @@ impl Reader {
     /// Shows every folder and regular file in `dir` to `visit`, files first by
     /// their inode alone. The outer error is a folder that could not be read
     /// at all, the inner one `visit` calling an end to it. False when only a
-    /// part of it could be read.
+    /// part of it could be read, or its names and not what they stand for.
     pub fn read(
         &mut self,
         dir: &Dir,
         mut visit: impl FnMut(Seen) -> Result<bool, Stop>,
     ) -> io::Result<Result<bool, Stop>> {
         let fd = dir.0.as_raw_fd();
-        let mut first = true;
+        let (mut first, mut whole) = (true, true);
         loop {
             let size = self.buf.len() * 8;
             let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, self.buf.as_mut_ptr(), size) };
@@ -137,7 +137,7 @@ impl Reader {
                 return Err(io::Error::last_os_error());
             }
             if n <= 0 {
-                return Ok(Ok(n == 0));
+                return Ok(Ok(n == 0 && whole));
             }
             first = false;
             let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr().cast::<u8>(), n as usize) };
@@ -165,7 +165,12 @@ impl Reader {
                     }
                 }
                 let raw = &bytes[e.name as usize..];
-                let Ok(m) = stat(dir, raw.as_ptr().cast()) else { continue };
+                let Ok(m) = stat(dir, raw.as_ptr().cast()) else {
+                    // Gone since, or a mount that is not for everyone. But in
+                    // a folder without the x permission it is all of them.
+                    whole &= stat(dir, c".".as_ptr()).is_ok();
+                    continue;
+                };
                 if !m.dir && !m.file {
                     continue;
                 }
