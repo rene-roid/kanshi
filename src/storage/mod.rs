@@ -590,6 +590,12 @@ impl Scanner {
             // not be the end of measuring all others.
             let walk = AssertUnwindSafe(|| self.walk_one(&key, &job, &cancel, meter));
             if panic::catch_unwind(walk).is_err() {
+                // Nor be tried over and over: it is due again when any other
+                // would be, and until then the page says it is incomplete.
+                let mut cache = lock(&self.cache);
+                let s = cache.get(&key).unwrap_or_default();
+                cache.put(&key, Sized { at: unix_time() as i64, unreadable: s.unreadable.max(1), ..s });
+                drop(cache);
                 lock(&self.state).queue.current = None;
             }
             if saved.elapsed() > SAVE_EVERY {

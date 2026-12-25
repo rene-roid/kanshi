@@ -269,9 +269,13 @@ fn a_walk_that_panics_is_not_the_last_one() {
     lock(&s.cache).put(&bad, Sized { at: i64::MIN, ..Sized::default() });
     s.list(0, "").unwrap();
     drained(&s);
-    assert_eq!(s.list(0, "").unwrap().dirs.iter().filter(|d| d.pending).count(), 1, "only the one that fails");
+    let l = s.list(0, "").unwrap();
+    assert_eq!((l.pending, l.unreadable), (0, 1), "only one fails, and it is not tried again right away");
+    assert!(!s.status().scanning && l.dirs.iter().any(|d| d.size > 0));
     lock(&s.cache).remove(&bad);
-    settled(&s, "");
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    assert_eq!(settled(&s, "").unreadable, 0);
 }
 
 #[test]
