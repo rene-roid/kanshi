@@ -161,31 +161,32 @@ fn what_is_left_out_can_be_written_with_a_link() {
 #[test]
 fn what_is_left_out_can_change_during_a_walk() {
     let (disk, home) = (TempDir::new(), TempDir::new());
-    for i in 0..3000 {
-        disk.file(&format!("a/many/{i}"), 1);
-    }
+    disk.file("a/x", 5000);
     disk.file("a/secret/x", 900_000);
     let mut cfg = config(disk.path(), &home);
-    let mut exclude = |folder: &str, cpu| {
+    let mut exclude = |folder: &str| {
         cfg.settings.storage_exclude = vec![disk.path().join(folder).to_string_lossy().into()];
-        cfg.settings.storage_cpu = cpu;
         cfg.clone()
     };
-    let mut without = exclude("a/secret", 100.0);
+    let mut without = exclude("a/secret");
     without.storage_cache = Some(home.path().join("another/sizes"));
     let right = settled(&scanner(&without), "").size;
 
-    // Slow enough to still be at it.
-    let s = scanner(&exclude("none", 1.0));
-    s.list(0, "").unwrap();
-    eventually("the walk to start", || s.status().current.is_some());
-    s.configure(&exclude("a/secret", 100.0).settings);
+    // The walk has its list, and waits for the index until it is let go.
+    let s = scanner(&exclude("none"));
+    let change_during_a_walk = |to: Config| {
+        let index = lock(&s.index);
+        s.list(0, "").unwrap();
+        eventually("the walk to start", || s.status().current.is_some());
+        thread::sleep(Duration::from_millis(100));
+        s.configure(&to.settings);
+        drop(index);
+    };
+    change_during_a_walk(exclude("a/secret"));
     assert_eq!(settled(&s, "").size, right);
 
-    s.configure(&exclude("none", 1.0).settings);
-    s.list(0, "").unwrap();
-    eventually("the walk to start", || s.status().current.is_some());
-    s.configure(&exclude("a", 100.0).settings);
+    s.configure(&exclude("none").settings);
+    change_during_a_walk(exclude("a"));
     drained(&s);
     let key = roots::key(&disk.path().join("a").to_string_lossy());
     assert_eq!(lock(&s.cache).get(&key), None, "it was measured all the same");
