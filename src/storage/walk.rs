@@ -181,6 +181,9 @@ impl Walk<'_> {
                 store.forget(&key);
             } else if let Err(e) = store.keep(new) {
                 (self.warn)(&e);
+                if full {
+                    store.forget(&key); // it is from before what this found
+                }
             }
         }
         Ok((nodes, doubtful))

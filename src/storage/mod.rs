@@ -169,6 +169,9 @@ pub struct Scanner {
     /// None when there is no cache file for an index to go beside.
     index: Mutex<Option<index::Store>>,
     index_failed: AtomicBool,
+    /// Folders to be read in full by the next walk that comes to them, or to
+    /// one they are in.
+    suspect: Mutex<Vec<String>>,
 
     /// Percent of a core.
     cpu: AtomicU32,
@@ -239,6 +242,7 @@ impl Scanner {
             tree_depth: cfg.tree_depth,
             index: Mutex::new(index),
             index_failed: AtomicBool::new(false),
+            suspect: Mutex::default(),
             cpu: AtomicU32::new(100),
             excluded: Mutex::default(),
             refresh: AtomicBool::new(false),
@@ -515,14 +519,24 @@ impl Scanner {
     /// ones measured a moment ago are left alone.
     pub fn rescan(self: &Arc<Self>, root: usize, rel: &str) -> Option<Status> {
         let o = self.open(root, rel, |_, _| {})?;
-        let cached = lock(&self.cache).children(&roots::key(&o.path.to_string_lossy()));
+        let key = roots::key(&o.path.to_string_lossy());
+        let cached = lock(&self.cache).children(&key);
         let now = unix_time() as i64;
         let recent = now - self.min_rescan.as_secs() as i64;
         let due = o.dirs.iter().filter(|name| {
             let s = cached.get(&name_key(&String::from_utf8_lossy(name)));
             s.is_none_or(|s| s.at <= recent || s.at > now)
         });
-        self.enqueue(due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect());
+        let jobs: Vec<_> = due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect();
+        if jobs.is_empty() {
+            // Its files have just been read, but no walk will say so to the
+            // folders above. The index is in use while there is one, and that
+            // can take an hour.
+            let mut suspect = lock(&self.suspect);
+            suspect.retain(|k| *k != key);
+            suspect.push(key);
+        }
+        self.enqueue(jobs);
         Some(self.status())
     }
 
@@ -649,6 +663,12 @@ impl Scanner {
             return;
         }
         let mut index = lock(&self.index);
+        for k in std::mem::take(&mut *lock(&self.suspect)) {
+            if let Some(store) = &*index {
+                store.forget(&k);
+                store.forget_above(&k);
+            }
+        }
         let share = if job.kind == Kind::Background { Share::Background } else { Share::Cpu(&self.cpu) };
         let found = Walk {
             depth: self.tree_depth,

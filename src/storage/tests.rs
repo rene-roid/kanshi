@@ -228,6 +228,33 @@ fn sizes_are_measured_again_when_they_are_old_or_asked_for() {
     });
 }
 
+/// No walk comes of it that would tell the folders above.
+#[test]
+fn a_rescan_of_a_folder_with_only_files_counts_above() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    for i in 0..600 {
+        fs::create_dir_all(disk.path().join(format!("all/{i}"))).unwrap();
+    }
+    let old = disk.file("all/0/old", 5000);
+    let write = |n: usize| {
+        let mut f = fs::File::options().append(true).open(&old).unwrap();
+        std::io::Write::write_all(&mut f, &vec![7; n]).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(90 * 86_400)).unwrap();
+    };
+    write(1);
+    thread::sleep(walk::RACY + Duration::from_millis(100)); // or it is read again anyway
+    let s = scanner(&config(disk.path(), &home));
+    let before = settled(&s, "").size;
+    write(900_000);
+    s.rescan(0, "all/0").unwrap();
+    let key = roots::key(&disk.path().join("all").to_string_lossy());
+    let known = lock(&s.cache).get(&key).unwrap();
+    lock(&s.cache).put(&key, Sized { at: known.at - 86_400, ..known });
+    s.list(0, "").unwrap();
+    drained(&s);
+    assert!(settled(&s, "").size > before + 800_000);
+}
+
 #[test]
 fn sizes_from_the_future_are_measured_again() {
     let (disk, home) = (TempDir::new(), TempDir::new());
@@ -442,6 +469,8 @@ mod index_walks {
         racy: Duration,
         doubt: u64,
         excluded: Vec<String>,
+        /// The index cannot be written.
+        warns: bool,
     }
 
     impl Bench {
@@ -450,7 +479,7 @@ mod index_walks {
             let store = index::Store::new(&home.path().join("cache"));
             let disk = TempDir::new();
             assert!(dir::keeps_ctime(&Dir::open(disk.path()).unwrap()), "point TMPDIR at ext4, xfs, btrfs or tmpfs");
-            Bench { disk, _home: home, store, racy: Duration::ZERO, doubt: u64::MAX, excluded: vec![] }
+            Bench { disk, _home: home, store, racy: Duration::ZERO, doubt: u64::MAX, excluded: vec![], warns: false }
         }
 
         /// Walks and returns the result and how many things were looked at.
@@ -472,7 +501,7 @@ mod index_walks {
                 racy: self.racy,
                 doubt: self.doubt,
                 index: keep.then_some(&mut self.store),
-                warn: &|e| panic!("{e}"),
+                warn: &|e| assert!(self.warns, "{e}"),
             };
             let Ok(nodes) = w.run(&self.disk.path().join(rel), full) else { panic!("the walk failed") };
             let taken = w.pace.taken;
@@ -632,6 +661,24 @@ mod index_walks {
         let after = b.walk().0;
         assert!(after[0].size > before);
         assert_eq!(after, b.truth());
+    }
+
+    /// Which is when a rescan is asked for.
+    #[test]
+    fn what_a_full_walk_finds_is_not_lost_on_a_full_disk() {
+        let mut b = Bench::new();
+        b.fill(600, 1);
+        let before = b.walk().0[0].size;
+        let mut old = OpenOptions::new().append(true).open(b.at("d1/e1/f0")).unwrap();
+        old.write_all(&[7; 90_000]).unwrap();
+        drop(old);
+        b.age("d1/e1/f0");
+        let index = fs::read_dir(b._home.path().join("cache.idx")).unwrap().next().unwrap().unwrap().path();
+        std::os::unix::fs::symlink("/dev/full", index.with_extension("tmp")).unwrap();
+        b.warns = true;
+        let found = b.walk_with(true, true).0;
+        assert!(found[0].size > before);
+        assert_eq!(b.walk().0, found);
     }
 
     #[test]
