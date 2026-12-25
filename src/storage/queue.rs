@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::pace::Cancel;
-use super::{join, parent};
+use super::{below, join, parent};
 
 /// Why a folder is walked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,10 +122,14 @@ impl Queue {
         }
     }
 
-    /// Has the walk under way start over, since what it goes by has changed.
-    pub fn start_over(&mut self) {
-        self.calls += 1;
-        self.put_back();
+    /// Has the walk under way start over if any of these folders has to do with
+    /// it, since whether they are left out has changed.
+    pub fn start_over(&mut self, changed: &[&String]) {
+        let related = |c: &Current| changed.iter().any(|k| below(&c.key, k) || below(k, &c.key));
+        if self.current.as_ref().is_some_and(related) {
+            self.calls += 1;
+            self.put_back();
+        }
     }
 
     /// Stops the walk under way and puts it back, ahead of its kind.
@@ -276,13 +280,15 @@ mod tests {
         add(&mut q, Stale, true, &["/a", "/b"]);
         q.next();
         add(&mut q, Urgent, false, &["/c"]);
-        q.start_over();
+        q.start_over(&[&key("/b"), &key("/ab"), &key("/c/a")]);
+        assert!(!q.current.as_ref().unwrap().cancel.is_set(), "none of them is in it");
+        q.start_over(&[&key("/b"), &key("/a/x/y")]);
         assert!(q.current.as_ref().unwrap().cancel.is_set());
         assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
-        q.start_over();
+        q.start_over(&[&key("/a/x/y")]);
         assert_eq!(list(&q).len(), 3, "it only does so once");
         q.next();
-        q.start_over();
+        q.start_over(&[&key("/")]);
         assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
     }
 

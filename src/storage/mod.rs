@@ -269,18 +269,18 @@ impl Scanner {
         let old = std::mem::replace(&mut *lock(&self.excluded), new.clone());
         // Every folder above one that is left out from now on, or is not any
         // more, comes to something else.
+        let gone = old.iter().filter(|k| !new.contains(k));
+        let changed: Vec<&String> = gone.chain(new.iter().filter(|k| !old.contains(k))).collect();
         let mut cache = lock(&self.cache);
-        for changed in old.iter().filter(|k| !new.contains(k)).chain(new.iter().filter(|k| !old.contains(k))) {
-            let mut key = Some(&changed[..]);
+        for k in &changed {
+            let mut key = Some(&k[..]);
             while let Some(k) = key {
                 cache.remove(k);
                 key = parent(k);
             }
         }
         // A walk goes by the list it started with.
-        if old != new {
-            lock(&self.state).queue.start_over();
-        }
+        lock(&self.state).queue.start_over(&changed);
     }
 
     /// Folders to leave out, as cache keys. They may be written as host paths
