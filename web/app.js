@@ -851,10 +851,11 @@
   // background; the live stream carries them from there.
   $("#rescan").addEventListener("click", async () => {
     try {
-      const res = await fetch("/api/storage/rescan?" + dirQuery(rootIndex, segs),
-        { method: "POST", headers: { "X-Kanshi": "1" } });
-      if (res.ok) onScanStatus(await res.json());
-    } catch (err) { /* the next frame will say where things stand */ }
+      onScanStatus(await getJSON("/api/storage/rescan?" + dirQuery(rootIndex, segs),
+        { method: "POST", headers: { "X-Kanshi": "1" } }));
+    } catch (err) {
+      setHint("Could not measure these folders again: " + err.message);
+    }
   });
 
   let resizeTimer;
@@ -1060,7 +1061,10 @@
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       r = await res.json();
-    } catch (e) { return; }
+    } catch (e) {
+      if (token === tlToken) $("#tl-status").textContent = "Could not load that moment. Try again.";
+      return;
+    }
     if (token !== tlToken) return;
     tl.at = r.t;
     document.body.classList.add("is-history");

@@ -251,11 +251,14 @@ The folder size cache is started over once.
 
 ## Uninstalling
 
-- **Windows:** delete the `.exe`, `%APPDATA%\kanshi\`, and the scheduled task if you made one.
-- **Linux service:** `sudo systemctl disable --now kanshi`, then remove `/etc/systemd/system/kanshi.service`,
-  `/usr/local/bin/kanshi` and `/var/lib/kanshi`.
-- **Docker Compose / npx:** `docker compose down` (or `npx @yuuki824/kanshi down`), then
-  `docker image rm ghcr.io/rene-roid/kanshi`.
+- **Windows:** delete the `.exe`, `%APPDATA%\kanshi\` (settings), `%LocalAppData%\kanshi\` (history and folder sizes),
+  and the scheduled task if you made one.
+- **Linux binary:** delete it, `~/.config/kanshi` (settings) and `~/.cache/kanshi` (history and folder sizes).
+- **Linux service:** `sudo systemctl disable --now kanshi`, then `sudo systemctl clean --what=all kanshi`, which deletes
+  its settings, history and folder sizes, and remove `/etc/systemd/system/kanshi.service` and `/usr/local/bin/kanshi`.
+- **Docker Compose / npx:** `docker compose down -v` (or `npx @yuuki824/kanshi down -v`), then
+  `docker image rm ghcr.io/rene-roid/kanshi`. The `-v` deletes the settings, history and folder sizes too; without it
+  they are there again if you come back.
 
 Kanshi writes nothing anywhere else.
 

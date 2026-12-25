@@ -41,7 +41,10 @@ pub enum Error {
     Denied,
     Timeout,
     Status(u16, String),
+    /// The connection is of no use any more.
     Broken(String),
+    /// A whole answer, but not one that makes sense here.
+    Garbled(String),
 }
 
 impl Error {
@@ -262,7 +265,7 @@ impl Conn {
             let why = serde_json::from_slice::<Failure>(&body).map(|f| f.message).unwrap_or_default();
             return Err(Error::Status(head.status, why));
         }
-        serde_json::from_slice(&body).map_err(|e| Error::Broken(format!("unexpected answer: {e}")))
+        serde_json::from_slice(&body).map_err(|e| Error::Garbled(format!("unexpected answer: {e}")))
     }
 
     pub fn get<T: DeserializeOwned>(&mut self, path: &str, deadline: Instant) -> Result<T, Error> {

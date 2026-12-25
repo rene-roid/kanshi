@@ -1,5 +1,26 @@
 use super::*;
 
+const MACHINE: Machine = Machine { cores: 4, memory: 1000 };
+
+#[test]
+fn a_container_is_measured_against_its_machine() {
+    let measure = |used: Usage, before: Usage| {
+        let second = Duration::from_secs(1);
+        let now = Instant::now() + second;
+        let mut e = Entry { last: Some((now - second, before)), ..Entry::default() };
+        let mut row = Container::default();
+        e.measure(&mut row, Some((now, used)), MACHINE);
+        (row.cpu, row.mem_limit, row.mem_percent)
+    };
+    let used = |cpu_ns| Usage { cpu_ns: Some(cpu_ns), memory: 500, ..Usage::default() };
+    // However few of the cores kanshi itself is allowed to use.
+    assert_eq!(measure(used(2_500_000_000), used(0)), (250.0, 1000, 50.0));
+    assert_eq!(measure(used(9_000_000_000), used(0)).0, 400.0);
+    // The daemon may be on another machine, and says what that one has.
+    let there = |cpu_ns| Usage { limit: Some(4000), cores: Some(16), ..used(cpu_ns) };
+    assert_eq!(measure(there(9_000_000_000), there(0)), (900.0, 4000, 12.5));
+}
+
 #[test]
 fn ports_fold_dual_stack_mappings_together() {
     let n: NetworkPart = serde_json::from_str(
@@ -28,12 +49,12 @@ fn ports_fold_dual_stack_mappings_together() {
 fn a_machine_without_docker_is_not_asked_every_reading() {
     let host = if cfg!(windows) { "npipe:////./pipe/kanshi-no-such-pipe" } else { "unix:///nonexistent/docker.sock" };
     let mut c = Client::new(host, "", 4);
-    let r = c.sample(1000);
+    let r = c.sample(MACHINE);
     assert!(r.unavailable && r.error.starts_with("Docker failed: ") && r.containers.is_empty());
     let (until, _) = c.held.as_ref().unwrap();
     assert!(*until > Instant::now() + RETRY_ABSENT / 2);
-    assert!(c.sample(1000).unavailable);
-    assert!(Client::new("ssh://nas", "", 4).sample(1000).unavailable);
+    assert!(c.sample(MACHINE).unavailable);
+    assert!(Client::new("ssh://nas", "", 4).sample(MACHINE).unavailable);
 }
 
 #[cfg(target_os = "linux")]
@@ -56,6 +77,14 @@ mod daemon {
         streams: Vec<UnixStream>,
         conns: Vec<UnixStream>,
         hang: bool,
+        /// A container the daemon never finishes describing.
+        stuck: Option<String>,
+        /// One it hangs up on instead.
+        dropped: Option<String>,
+        /// How long describing one takes.
+        slow: Duration,
+        /// A container whose figures come when nobody waits for them any more.
+        late: Option<String>,
         cpu: u64,
     }
 
@@ -94,26 +123,41 @@ mod daemon {
                         s.streams.push(c.try_clone().unwrap());
                         ("events", Some(String::new()))
                     } else if path.contains("/containers/json") {
-                        let ids: Vec<String> =
-                            s.containers.keys().map(|id| format!(r#"{{"Id":"{id}","Labels":{{}}}}"#)).collect();
-                        ("list", Some(format!("[{}]", ids.join(","))))
+                        let ids = s.containers.iter().map(|(id, details)| {
+                            let state = if details.contains("exited") { "exited" } else { "running" };
+                            format!(
+                                r#"{{"Id":"{id}","Names":["/{id}-1"],"State":"{state}","Status":"{state} so far"}}"#
+                            )
+                        });
+                        ("list", Some(format!("[{}]", ids.collect::<Vec<_>>().join(","))))
                     } else if path.contains("/stats") {
                         s.cpu += 1_000_000;
                         let cpu = s.cpu;
+                        let memory = id.trim_start_matches(char::is_alphabetic).parse().unwrap_or(500);
                         (
                             "stats",
                             Some(format!(
-                                r#"{{"cpu_stats":{{"cpu_usage":{{"total_usage":{cpu}}},"system_cpu_usage":1}},"memory_stats":{{"usage":500}}}}"#
+                                r#"{{"cpu_stats":{{"cpu_usage":{{"total_usage":{cpu}}},"system_cpu_usage":1}},"memory_stats":{{"usage":{memory}}}}}"#
                             )),
                         )
                     } else {
                         ("inspect", s.containers.get(&id).cloned())
                     };
                     *s.asked.entry(what).or_default() += 1;
-                    if s.hang {
+                    if s.hang || what == "inspect" && s.stuck.as_ref() == Some(&id) {
                         return;
                     }
+                    if what == "inspect" && s.dropped.as_ref() == Some(&id) {
+                        let _ = c.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                    let slow = match what {
+                        "inspect" => s.slow,
+                        "stats" if s.late.as_ref() == Some(&id) => PATIENCE * 5 / 4,
+                        _ => Duration::ZERO,
+                    };
                     drop(s);
+                    thread::sleep(slow);
                     if what == "events" {
                         return;
                     }
@@ -180,7 +224,7 @@ mod daemon {
         d.put("ccc", "job", "exited", "");
         let mut c = Client::new(&host, "", 2);
 
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert_eq!(r.error, "");
         assert_eq!((names(&r), r.running, r.total), (vec!["db", "web", "job"], 2, 3));
         let db = &r.containers[0];
@@ -190,10 +234,10 @@ mod daemon {
         assert!(!serde_json::to_string(&r).unwrap().contains("secret"));
 
         thread::sleep(Duration::from_millis(20));
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert!(r.containers[0].cpu > 0.0 && r.containers[1].cpu > 0.0);
         for _ in 0..5 {
-            c.sample(1000);
+            c.sample(MACHINE);
         }
         assert_eq!((d.asked("list"), d.asked("inspect"), d.asked("events")), (1, 3, 1));
 
@@ -204,7 +248,7 @@ mod daemon {
         d.tell("destroy", "ccc");
         d.put("aaa", "web", "exited", "");
         d.tell("die", "aaa");
-        eventually("the events", || names(&c.sample(1000)) == ["db", "new", "web"]);
+        eventually("the events", || names(&c.sample(MACHINE)) == ["db", "new", "web"]);
         assert_eq!((d.asked("list"), d.asked("inspect")), (1, 5), "one look per container, however many events");
         assert_eq!(d.asked("wrong version"), 0);
     }
@@ -215,12 +259,12 @@ mod daemon {
         let (d, host) = Fake::start(&dir);
         d.put("aaa", "web", "running", "");
         let mut c = Client::new(&host, "", 2);
-        assert_eq!(c.sample(1000).total, 1);
+        assert_eq!(c.sample(MACHINE).total, 1);
         d.put("bbb", "db", "running", "");
         for s in d.0.lock().unwrap().conns.drain(..) {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        eventually("the new container", || c.sample(1000).total == 2);
+        eventually("the new container", || c.sample(MACHINE).total == 2);
         assert_eq!(d.asked("list"), 2);
         c.rest();
         assert!(c.session.is_none());
@@ -232,9 +276,98 @@ mod daemon {
         let (d, host) = Fake::start(&dir);
         d.0.lock().unwrap().hang = true;
         let mut c = Client::new(&host, "", 2);
-        let r = c.sample(1000);
+        let r = c.sample(MACHINE);
         assert_eq!((r.error.as_str(), r.unavailable), ("Docker did not answer in time.", false));
         let start = Instant::now();
-        assert!(!c.sample(1000).error.is_empty() && start.elapsed() < PATIENCE / 2, "nor waited for every reading");
+        assert!(!c.sample(MACHINE).error.is_empty() && start.elapsed() < PATIENCE / 2, "nor waited for every reading");
+    }
+
+    #[test]
+    fn one_container_that_cannot_be_described_does_not_hide_the_others() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        d.put("aaa", "web", "running", "");
+        d.put("bbb", "db", "running", "");
+        d.put("ccc", "job", "running", "");
+        d.put("ddd", "app", "running", "");
+        // An answer that is not what was expected, one that never comes, and
+        // a connection that is closed in its place.
+        d.0.lock().unwrap().containers.insert("bbb".into(), r#"{"Name":"/db-1","RestartCount":-1}"#.into());
+        d.0.lock().unwrap().stuck = Some("ccc".into());
+        d.0.lock().unwrap().dropped = Some("ddd".into());
+        let mut c = Client::new(&host, "", 2);
+        eventually("all of them looked at", || {
+            let r = c.sample(MACHINE);
+            assert_eq!((r.error.as_str(), r.total, r.running), ("", 4, 4));
+            names(&r) == ["bbb-1", "ccc-1", "ddd-1", "web"] && c.session.as_ref().unwrap().changed.is_empty()
+        });
+        let asked = d.asked("inspect");
+        let r = c.sample(MACHINE);
+        assert_eq!(d.asked("inspect"), asked, "nor is it tried at every reading");
+        let known: Vec<bool> = r.containers.iter().map(|c| !c.no_stats).collect();
+        assert_eq!((known, r.containers[0].status.as_str()), (vec![false, false, false, true], "running so far"));
+
+        // One is looked at again when something happens to it.
+        d.0.lock().unwrap().stuck = None;
+        d.tell("start", "ccc");
+        eventually("its details", || names(&c.sample(MACHINE)) == ["bbb-1", "ddd-1", "job", "web"]);
+
+        // A new one is there though it cannot be described, and one that was
+        // known and stops does not go on as running.
+        d.put("eee", "new", "running", "");
+        d.0.lock().unwrap().stuck = Some("eee".into());
+        d.0.lock().unwrap().dropped = Some("aaa".into());
+        d.put("aaa", "web", "exited", "");
+        d.tell("create", "eee");
+        d.tell("die", "aaa");
+        eventually("both", || {
+            let r = c.sample(MACHINE);
+            names(&r) == ["bbb-1", "ddd-1", "eee-1", "job", "aaa-1"] && r.containers[4].state == "exited"
+        });
+    }
+
+    #[test]
+    fn a_late_answer_is_not_taken_for_another_containers() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        ["c10", "c20", "c30", "c40"].iter().for_each(|id| d.put(id, id, "running", ""));
+        d.0.lock().unwrap().late = Some("c10".into());
+        let r = Client::new(&host, "", 2).sample(MACHINE);
+        let used: Vec<_> = r.containers.iter().map(|c| (c.name.as_str(), c.no_stats, c.mem_used)).collect();
+        assert_eq!(used, [("c10", true, 0), ("c20", false, 20), ("c30", false, 30), ("c40", false, 40)]);
+    }
+
+    #[test]
+    fn many_slow_answers_do_not_hold_up_a_reading() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        (0..20).for_each(|i| d.put(&format!("id{i:02}"), &format!("svc{i:02}"), "running", ""));
+        d.0.lock().unwrap().slow = PATIENCE / 5;
+        let mut c = Client::new(&host, "", 2);
+        let start = Instant::now();
+        let r = c.sample(MACHINE);
+        assert!(start.elapsed() < 3 * PATIENCE, "{:?}", start.elapsed());
+        assert_eq!((r.error.as_str(), r.total), ("", 20));
+        eventually("the rest", || c.sample(MACHINE).containers.iter().all(|c| c.name.starts_with("svc")));
+        assert_eq!((d.asked("list"), d.asked("inspect")), (1, 20));
+    }
+
+    #[test]
+    fn a_connection_closed_while_it_was_idle_is_opened_again() {
+        let dir = TempDir::new();
+        let (d, host) = Fake::start(&dir);
+        d.put("aaa", "web", "running", "");
+        let mut c = Client::new(&host, "", 2);
+        assert_eq!(c.sample(MACHINE).total, 1);
+        // Only the one for questions: the events are never idle for a proxy.
+        let _ = d.0.lock().unwrap().conns[0].shutdown(std::net::Shutdown::Both);
+        d.put("aaa", "web", "exited", "");
+        d.tell("die", "aaa");
+        eventually("the event", || {
+            let r = c.sample(MACHINE);
+            assert_eq!(r.error, "");
+            r.running == 0
+        });
+        assert_eq!(d.asked("list"), 1);
     }
 }

@@ -125,6 +125,74 @@ fn only_what_a_walk_would_reach_can_be_listed() {
 }
 
 #[test]
+fn a_root_can_be_left_out() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    disk.file("b/in/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.storage_roots.push(format!("In={}", disk.path().join("b/in").display()));
+    let s = scanner(&cfg);
+    let mut shown = |exclude: &[&str]| {
+        let paths = exclude.iter().map(|p| disk.path().join(p).to_string_lossy().into());
+        cfg.settings.storage_exclude = paths.collect();
+        s.configure(&cfg.settings);
+        s.snapshot().roots.into_iter().map(|r| r.name).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&["b/in"]), ["Root"]);
+    assert_eq!(shown(&["b"]), ["Root"]);
+    assert_eq!(shown(&["a", "b/in/x"]), ["Root", "In"]);
+    assert!(shown(&[""]).is_empty());
+    assert!(s.list(0, "").is_none() && s.rescan(0, "").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_left_out_can_be_written_with_a_link() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("real/a/x", 5000);
+    disk.file("real/secret/x", 5000);
+    let link = disk.path().join("link");
+    std::os::unix::fs::symlink("real", &link).unwrap();
+    let mut cfg = config(&link, &home);
+    cfg.settings.storage_exclude = vec![link.join("secret").to_string_lossy().into()];
+    assert_eq!(dir_names(&settled(&scanner(&cfg), "")), ["a"]);
+}
+
+#[test]
+fn what_is_left_out_can_change_during_a_walk() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    disk.file("a/secret/x", 900_000);
+    let mut cfg = config(disk.path(), &home);
+    let mut exclude = |folder: &str| {
+        cfg.settings.storage_exclude = vec![disk.path().join(folder).to_string_lossy().into()];
+        cfg.clone()
+    };
+    let mut without = exclude("a/secret");
+    without.storage_cache = Some(home.path().join("another/sizes"));
+    let right = settled(&scanner(&without), "").size;
+
+    // The walk has its list, and waits for the index until it is let go.
+    let s = scanner(&exclude("none"));
+    let change_during_a_walk = |to: Config| {
+        let index = lock(&s.index);
+        s.list(0, "").unwrap();
+        eventually("the walk to start", || s.status().current.is_some());
+        thread::sleep(Duration::from_millis(100));
+        s.configure(&to.settings);
+        drop(index);
+    };
+    change_during_a_walk(exclude("a/secret"));
+    assert_eq!(settled(&s, "").size, right);
+
+    s.configure(&exclude("none").settings);
+    change_during_a_walk(exclude("a"));
+    drained(&s);
+    let key = roots::key(&disk.path().join("a").to_string_lossy());
+    assert_eq!(lock(&s.cache).get(&key), None, "it was measured all the same");
+}
+
+#[test]
 fn sizes_are_measured_again_when_they_are_old_or_asked_for() {
     let (disk, home) = (TempDir::new(), TempDir::new());
     disk.file("a/x", 100_000);
@@ -161,6 +229,83 @@ fn sizes_are_measured_again_when_they_are_old_or_asked_for() {
     });
 }
 
+/// No walk comes of it that would tell the folders above.
+#[test]
+fn a_rescan_of_a_folder_with_only_files_counts_above() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    for i in 0..600 {
+        fs::create_dir_all(disk.path().join(format!("all/{i}"))).unwrap();
+    }
+    let old = disk.file("all/0/old", 5000);
+    let write = |n: usize| {
+        let mut f = fs::File::options().append(true).open(&old).unwrap();
+        std::io::Write::write_all(&mut f, &vec![7; n]).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(90 * 86_400)).unwrap();
+    };
+    write(1);
+    thread::sleep(walk::RACY + Duration::from_millis(100)); // or it is read again anyway
+    let s = scanner(&config(disk.path(), &home));
+    let before = settled(&s, "").size;
+    write(900_000);
+    s.rescan(0, "all/0").unwrap();
+    let key = roots::key(&disk.path().join("all").to_string_lossy());
+    let known = lock(&s.cache).get(&key).unwrap();
+    lock(&s.cache).put(&key, Sized { at: known.at - 86_400, ..known });
+    s.list(0, "").unwrap();
+    drained(&s);
+    assert!(settled(&s, "").size > before + 800_000);
+}
+
+#[test]
+fn sizes_from_the_future_are_measured_again() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.storage_min_rescan = Duration::from_secs(60);
+    let s = scanner(&cfg);
+    let before = settled(&s, "").dirs[0].size;
+    let key = roots::key(&disk.path().join("a").to_string_lossy());
+    let ahead = || {
+        let mut cache = lock(&s.cache);
+        let size = cache.get(&key).unwrap();
+        cache.put(&key, Sized { at: size.at + 30 * 86_400, ..size });
+    };
+    let known = || lock(&s.cache).get(&key).unwrap().size;
+    ahead();
+    disk.file("a/y", 100_000);
+    s.list(0, "").unwrap();
+    drained(&s);
+    let after = known();
+    assert!(after > before);
+
+    ahead();
+    disk.file("a/z", 100_000);
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    assert!(known() > after);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_walk_that_panics_is_not_the_last_one() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/b/x", 5000);
+    disk.file("c/x", 5000);
+    let s = scanner(&config(disk.path(), &home));
+    // So long ago that working out how long panics, in a debug build.
+    let bad = roots::key(&disk.path().join("a/b").to_string_lossy());
+    lock(&s.cache).put(&bad, Sized { at: i64::MIN, ..Sized::default() });
+    s.list(0, "").unwrap();
+    drained(&s);
+    let l = s.list(0, "").unwrap();
+    assert_eq!((l.pending, l.unreadable), (0, 1), "only one fails, and it is not tried again right away");
+    assert!(!s.status().scanning && l.dirs.iter().any(|d| d.size > 0));
+    lock(&s.cache).remove(&bad);
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    assert_eq!(settled(&s, "").unreadable, 0);
+}
+
 #[test]
 fn a_cache_that_cannot_be_saved_says_so() {
     let (disk, home) = (TempDir::new(), TempDir::new());
@@ -192,11 +337,41 @@ fn folders_that_cannot_be_entered_are_counted() {
     }
     let s = scanner(&config(disk.path(), &home));
     let (l, inside) = (settled(&s, ""), settled(&s, "a/b/locked"));
+    // It lists what is in it, and that is all.
+    mode(0o444);
+    s.rescan(0, "").unwrap();
+    drained(&s);
+    let (listed, names) = (settled(&s, "").unreadable, settled(&s, "a/b/locked").unreadable);
     mode(0o755);
     assert_eq!((l.unreadable, inside.path.as_str(), inside.partial), (1, "a/b", true));
+    assert_eq!((listed, names), (1, 1));
     s.rescan(0, "").unwrap();
     drained(&s);
     assert_eq!(settled(&s, "").unreadable, 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_folder_that_reads_only_in_part_says_so() {
+    let disk = TempDir::new();
+    let fill = |n: usize| (0..n).for_each(|i| drop(disk.file(&format!("a/{i}{}", "-".repeat(200)), 1)));
+    let read = |visit: &mut dyn FnMut()| {
+        let dir = Dir::open(&disk.path().join("a")).unwrap();
+        let read = Reader::new().read(&dir, |_| {
+            visit();
+            Ok(true)
+        });
+        read.unwrap().unwrap()
+    };
+    // More than it is told about at once, and then there is no more to tell.
+    fill(1000);
+    assert!(read(&mut || ()));
+    let mut gone = false;
+    assert!(!read(&mut || {
+        if !std::mem::replace(&mut gone, true) {
+            fs::remove_dir_all(disk.path().join("a")).unwrap();
+        }
+    }));
 }
 
 #[test]
@@ -228,6 +403,45 @@ fn folders_opened_lately_are_kept_fresh_for_the_next_visit() {
 }
 
 #[test]
+fn switching_refresh_off_drops_what_it_had_queued() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    disk.file("a/x", 5000);
+    let mut cfg = config(disk.path(), &home);
+    cfg.settings.storage_refresh = true;
+    let s = scanner(&cfg);
+    lock(&s.state).walking = true; // so nothing takes it off the queue
+    s.enqueue(s.refreshable(vec![roots::key(&disk.path().join("a").to_string_lossy())]));
+    s.configure(&cfg.settings);
+    assert!(s.status().scanning);
+    lock(&s.state).walking = false; // as when the disk is too busy
+    assert_eq!((s.status().scanning, s.status().queued), (false, 1));
+    cfg.settings.storage_refresh = false;
+    s.configure(&cfg.settings);
+    assert!(!s.status().scanning);
+}
+
+/// None of these takes long enough for a rest of its own.
+#[cfg(target_os = "linux")]
+#[test]
+fn small_folders_add_up_to_a_rest() {
+    let (disk, home) = (TempDir::new(), TempDir::new());
+    for i in 0..300 {
+        disk.file(&format!("{i}/x"), 1);
+    }
+    let mut cfg = config(disk.path(), &home);
+    let s = scanner(&cfg);
+    settled(&s, "");
+    cfg.settings.storage_cpu = 1.0;
+    s.configure(&cfg.settings);
+    s.rescan(0, "").unwrap();
+    thread::sleep(Duration::from_millis(150));
+    assert!(s.status().scanning, "1% of a core would take it seconds");
+    cfg.settings.storage_cpu = 100.0;
+    s.configure(&cfg.settings);
+    drained(&s);
+}
+
+#[test]
 fn keys_know_what_they_are_in() {
     let k = |s: &str| if cfg!(windows) { format!("c:{}", s.replace('/', "\\")) } else { s.to_string() };
     assert_eq!(parent(&k("/a/b")), Some(&k("/a")[..]));
@@ -244,6 +458,7 @@ fn keys_know_what_they_are_in() {
 mod index_walks {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
+    use std::os::unix::fs::FileExt;
     use std::time::SystemTime;
 
     use super::*;
@@ -253,7 +468,10 @@ mod index_walks {
         _home: TempDir,
         store: index::Store,
         racy: Duration,
+        doubt: u64,
         excluded: Vec<String>,
+        /// The index cannot be written.
+        warns: bool,
     }
 
     impl Bench {
@@ -262,25 +480,31 @@ mod index_walks {
             let store = index::Store::new(&home.path().join("cache"));
             let disk = TempDir::new();
             assert!(dir::keeps_ctime(&Dir::open(disk.path()).unwrap()), "point TMPDIR at ext4, xfs, btrfs or tmpfs");
-            Bench { disk, _home: home, store, racy: Duration::ZERO, excluded: vec![] }
+            Bench { disk, _home: home, store, racy: Duration::ZERO, doubt: u64::MAX, excluded: vec![], warns: false }
         }
 
         /// Walks and returns the result and how many things were looked at.
         fn walk_with(&mut self, full: bool, keep: bool) -> (Vec<Node>, u32) {
+            self.walk_in("", full, keep)
+        }
+
+        fn walk_in(&mut self, rel: &str, full: bool, keep: bool) -> (Vec<Node>, u32) {
             // The kernel stamps changes with a clock that ticks every few
             // milliseconds, and nothing here may fall in the same tick.
             thread::sleep(Duration::from_millis(15));
             let (cancel, progress, cpu) = (Cancel::default(), AtomicU64::new(0), AtomicU32::new(100));
+            let mut meter = Meter::new();
             let mut w = Walk {
                 depth: 3,
                 excluded: &self.excluded,
                 progress: &progress,
-                pace: Pace::new(&cancel, Share::Cpu(&cpu)),
+                pace: Pace::new(&cancel, Share::Cpu(&cpu), &mut meter),
                 racy: self.racy,
+                doubt: self.doubt,
                 index: keep.then_some(&mut self.store),
-                warn: &|e| panic!("{e}"),
+                warn: &|e| assert!(self.warns, "{e}"),
             };
-            let Ok(nodes) = w.run(self.disk.path(), full) else { panic!("the walk failed") };
+            let Ok(nodes) = w.run(&self.disk.path().join(rel), full) else { panic!("the walk failed") };
             let taken = w.pace.taken;
             assert_eq!(progress.load(Relaxed), nodes[0].size);
             thread::sleep(Duration::from_millis(15));
@@ -307,9 +531,13 @@ mod index_walks {
 
         /// A file that was written long ago.
         fn old_file(&self, rel: &str, n: usize) {
-            let p = self.disk.file(rel, n);
+            self.disk.file(rel, n);
+            self.age(rel);
+        }
+
+        fn age(&self, rel: &str) {
             let then = SystemTime::now() - Duration::from_secs(90 * 86_400);
-            File::options().write(true).open(p).unwrap().set_modified(then).unwrap();
+            File::options().write(true).open(self.at(rel)).unwrap().set_modified(then).unwrap();
         }
 
         fn at(&self, rel: &str) -> PathBuf {
@@ -355,6 +583,14 @@ mod index_walks {
         b.walk();
         OpenOptions::new().append(true).open(b.at("busy/49")).unwrap().write_all(&[7; 90_000]).unwrap();
         assert_eq!(b.walk().0, b.truth());
+        // Small and old, but with room to grow into.
+        b.old_file("vm/disk.img", 5000);
+        let image = OpenOptions::new().write(true).open(b.at("vm/disk.img")).unwrap();
+        image.set_len(2 << 30).unwrap();
+        b.age("vm/disk.img");
+        b.walk();
+        image.write_all_at(&[7; 90_000], 1 << 30).unwrap();
+        assert_eq!(b.walk().0, b.truth());
     }
 
     #[test]
@@ -376,6 +612,110 @@ mod index_walks {
         fs::remove_file(b.at("d1/e1/large")).unwrap();
         fs::remove_file(b.at("d2/e2/linked")).unwrap();
         assert_eq!(b.walk().0, b.truth());
+    }
+
+    #[test]
+    fn a_file_that_gains_a_name_in_a_large_tree_is_counted_once() {
+        let mut b = Bench::new();
+        for i in 0..20_500 {
+            fs::create_dir_all(b.at(&format!("d{}/e{i}", i % 20))).unwrap();
+        }
+        b.old_file("d1/e1/large", 3_000_000);
+        let before = b.walk().0[0].size;
+        fs::hard_link(b.at("d1/e1/large"), b.at("d15/large")).unwrap();
+        assert_eq!(b.walk().0[0].size, before);
+    }
+
+    #[test]
+    fn what_may_count_twice_does_not_add_up() {
+        let mut b = Bench::new();
+        b.doubt = walk::DOUBT;
+        b.fill(600, 1);
+        b.old_file("films/one", 4_000_000);
+        for i in 0..8 {
+            b.old_file(&format!("photos/{i}/old"), 35_000);
+        }
+        let before = b.walk().0[0].size;
+        let mut over = Vec::new();
+        // Each is 0.4% of it all, so none is worth walking it all again for.
+        for i in 0..8 {
+            fs::create_dir_all(b.at(&format!("backup/{i}"))).unwrap();
+            fs::hard_link(b.at(&format!("photos/{i}/old")), b.at(&format!("backup/{i}/old"))).unwrap();
+            over.push(b.walk().0[0].size - before);
+        }
+        assert!(over[0] > 0 && over.iter().all(|n| *n < before / 200), "{over:?}");
+    }
+
+    /// A new name for every file, every night. With nothing counted twice it
+    /// takes no second walk.
+    #[test]
+    fn a_row_of_backups_is_walked_once() {
+        for rel in ["all/s0", "all"] {
+            let mut b = Bench::new();
+            b.doubt = walk::DOUBT;
+            let folder = |s: &str, i: usize| format!("all/{s}/d{}/e{i}", i % 20);
+            let back_up = |b: &Bench| {
+                for i in 0..600 {
+                    fs::create_dir_all(b.at(&folder("s0", i))).unwrap();
+                    for f in ["f", "g"] {
+                        let [from, to] = ["s1", "s0"].map(|s| b.at(&folder(s, i)).join(f));
+                        fs::hard_link(from, to).unwrap();
+                    }
+                }
+            };
+            for i in 0..600 {
+                b.old_file(&format!("{}/f", folder("s1", i)), 5000);
+                b.old_file(&format!("{}/g", folder("s1", i)), 5000);
+            }
+            back_up(&b);
+            b.walk_in(rel, false, true);
+            for night in 0..3 {
+                fs::remove_dir_all(b.at("all/s1")).unwrap();
+                fs::rename(b.at("all/s0"), b.at("all/s1")).unwrap();
+                back_up(&b);
+                let (found, looked) = b.walk_in(rel, false, true);
+                let (truth, all) = b.walk_in(rel, true, false);
+                assert_eq!(found, truth);
+                // It may go through the index twice, but not through the files.
+                assert!(looked < all * 3 / 2, "{rel}, night {night}: {looked}, and there are {all}");
+            }
+        }
+    }
+
+    /// Written to in place, an old file is only noticed by a full walk.
+    #[test]
+    fn what_a_full_walk_finds_is_not_lost_on_the_folders_above() {
+        let mut b = Bench::new();
+        b.fill(600, 1);
+        b.old_file("d1/deep/er/old", 5000);
+        let before = b.walk().0[0].size;
+        let mut old = OpenOptions::new().append(true).open(b.at("d1/deep/er/old")).unwrap();
+        old.write_all(&[7; 90_000]).unwrap();
+        drop(old);
+        b.age("d1/deep/er/old");
+        assert_eq!(b.walk().0[0].size, before);
+        b.walk_in("d1/deep", true, true);
+        let after = b.walk().0;
+        assert!(after[0].size > before);
+        assert_eq!(after, b.truth());
+    }
+
+    /// Which is when a rescan is asked for.
+    #[test]
+    fn what_a_full_walk_finds_is_not_lost_on_a_full_disk() {
+        let mut b = Bench::new();
+        b.fill(600, 1);
+        let before = b.walk().0[0].size;
+        let mut old = OpenOptions::new().append(true).open(b.at("d1/e1/f0")).unwrap();
+        old.write_all(&[7; 90_000]).unwrap();
+        drop(old);
+        b.age("d1/e1/f0");
+        let index = fs::read_dir(b._home.path().join("cache.idx")).unwrap().next().unwrap().unwrap().path();
+        std::os::unix::fs::symlink("/dev/full", index.with_extension("tmp")).unwrap();
+        b.warns = true;
+        let found = b.walk_with(true, true).0;
+        assert!(found[0].size > before);
+        assert_eq!(b.walk().0, found);
     }
 
     #[test]

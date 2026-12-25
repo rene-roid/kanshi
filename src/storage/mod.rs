@@ -24,6 +24,7 @@ mod walk;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,7 @@ use crate::sys::{self, lock};
 use crate::vitals::{round1, unix_time};
 use cache::{Cache, Sized};
 use dir::{Dir, Reader, SEPARATOR, name_key};
-use pace::{Cancel, Pace, Share};
+use pace::{Cancel, Meter, Pace, Share};
 use queue::{Job, Kind, Queue};
 use walk::{Meta, Node, Seen, Walk};
 
@@ -168,6 +169,9 @@ pub struct Scanner {
     /// None when there is no cache file for an index to go beside.
     index: Mutex<Option<index::Store>>,
     index_failed: AtomicBool,
+    /// Folders to be read in full by the next walk that comes to them, or to
+    /// one they are in.
+    suspect: Mutex<Vec<String>>,
 
     /// Percent of a core.
     cpu: AtomicU32,
@@ -238,6 +242,7 @@ impl Scanner {
             tree_depth: cfg.tree_depth,
             index: Mutex::new(index),
             index_failed: AtomicBool::new(false),
+            suspect: Mutex::default(),
             cpu: AtomicU32::new(100),
             excluded: Mutex::default(),
             refresh: AtomicBool::new(false),
@@ -258,26 +263,38 @@ impl Scanner {
     /// Takes over settings changed from the dashboard.
     pub fn configure(&self, settings: &Settings) {
         self.set_pace(settings);
-        lock(&self.state).due = 0;
+        let mut s = lock(&self.state);
+        s.due = 0;
+        if !settings.storage_refresh {
+            s.queue.drop_all(Kind::Background);
+        }
+        drop(s);
         let new = self.excluded_keys(&settings.storage_exclude);
         let old = std::mem::replace(&mut *lock(&self.excluded), new.clone());
         // Every folder above one that is left out from now on, or is not any
         // more, comes to something else.
+        let gone = old.iter().filter(|k| !new.contains(k));
+        let changed: Vec<&String> = gone.chain(new.iter().filter(|k| !old.contains(k))).collect();
         let mut cache = lock(&self.cache);
-        for changed in old.iter().filter(|k| !new.contains(k)).chain(new.iter().filter(|k| !old.contains(k))) {
-            let mut key = Some(&changed[..]);
+        for k in &changed {
+            let mut key = Some(&k[..]);
             while let Some(k) = key {
                 cache.remove(k);
                 key = parent(k);
             }
         }
+        // A walk goes by the list it started with.
+        lock(&self.state).queue.start_over(&changed);
     }
 
     /// Folders to leave out, as cache keys. They may be written as host paths
-    /// or, in a container, as the paths it sees.
+    /// or, in a container, as the paths it sees. A walk never follows a link,
+    /// so it only comes to what one leads to under its own name.
     fn excluded_keys(&self, paths: &[String]) -> Vec<String> {
-        let mut out: Vec<String> =
-            paths.iter().flat_map(|p| [roots::key(p), roots::key(&self.roots.container_path(p))]).collect();
+        let keys = paths.iter().map(|p| roots::key(p));
+        let mut out: Vec<String> = keys.flat_map(|p| [roots::key(&self.roots.container_path(&p)), p]).collect();
+        #[cfg(target_os = "linux")]
+        out.extend(paths.iter().map(|p| roots::key(&self.roots.followed(p).to_string_lossy())));
         out.sort();
         out.dedup();
         out
@@ -289,7 +306,8 @@ impl Scanner {
         let current = s.queue.current.as_ref();
         let done = self.done.load(Relaxed);
         Status {
-            scanning: current.is_some() || s.queue.len() > 0,
+            // What waits for the disk to be less busy waits without a thread.
+            scanning: s.walking && (current.is_some() || s.queue.len() > 0),
             current: current.map(|c| c.job.label.clone()),
             queued: s.queue.len(),
             progress: current.filter(|_| s.total > 0).map(|_| Progress {
@@ -302,15 +320,18 @@ impl Scanner {
         }
     }
 
+    /// Not the ones that are left out, or in a folder that is.
     fn root_dirs(&self) -> Vec<RootDir> {
         let list = self.roots.roots();
+        let excluded = lock(&self.excluded).clone();
         let real = list.iter().map(|r| {
             // Windows would answer with a \\?\ path, and its links are
             // followed by whatever opens them.
-            let real = if cfg!(windows) { r.path.clone().into() } else { fs::canonicalize(&r.path).ok()? };
+            let real = if cfg!(windows) { roots::clean(&r.path) } else { fs::canonicalize(&r.path).ok()? };
             Path::is_dir(&real).then(|| RootDir { label: r.label.clone(), path: r.path.clone(), real })
         });
-        real.flatten().collect() // one that is not mounted is left out
+        // One that is not mounted is no root either.
+        real.flatten().filter(|r| !excluded.iter().any(|e| below(e, &r.key()))).collect()
     }
 
     fn root_keys(&self) -> Vec<String> {
@@ -335,12 +356,15 @@ impl Scanner {
 /* ── listing ────────────────────────────────────────────────────────────── */
 
 /// A folder that has just been read.
+#[derive(Default)]
 struct Opened {
     path: PathBuf,
     names: Vec<String>,
     partial: bool,
     /// The root itself could not be read.
     locked: bool,
+    /// Only a part of it could be read.
+    cut_short: bool,
     dev: u64,
     /// The folders in it that a walk would enter, as the disk has them.
     dirs: Vec<Vec<u8>>,
@@ -358,9 +382,8 @@ impl Scanner {
         let excluded = lock(&self.excluded).clone();
         let root = self.root_dirs().into_iter().nth(root)?;
         let mut rd = Reader::new();
-        let Opened { mut path, mut names, mut partial, .. } =
-            Opened { path: root.real, names: vec![], partial: false, locked: false, dev: 0, dirs: vec![] };
-        let locked = |path| Some(Opened { path, names: vec![], partial: false, locked: true, dev: 0, dirs: vec![] });
+        let (mut path, mut names, mut partial) = (root.real, Vec::new(), false);
+        let locked = |path| Some(Opened { path, locked: true, ..Opened::default() });
         let Ok(mut dir) = Dir::open(&path) else { return locked(path) };
         let dev = dir.meta().ok()?.dev;
 
@@ -390,8 +413,9 @@ impl Scanner {
                 }
                 Ok(true)
             });
-            if read.is_ok() {
-                return Some(Opened { path, names, partial, locked: false, dev, dirs });
+            if let Ok(whole) = read {
+                let cut_short = !whole.unwrap_or(false);
+                return Some(Opened { path, names, partial, locked: false, cut_short, dev, dirs });
             }
             // It can be looked up and still refuse to be read.
             let Some(d) = above.pop() else { return locked(path) };
@@ -403,8 +427,9 @@ impl Scanner {
     }
 
     /// Reads one folder and sizes the folders in it from the cache, queueing a
-    /// walk of each one the cache does not have or has let grow old. None only
-    /// when there is no such root.
+    /// walk of each one the cache does not have or has let grow old, or that a
+    /// clock gone wrong has dated in the future. None only when there is no
+    /// such root.
     pub fn list(self: &Arc<Self>, root: usize, rel: &str) -> Option<Listing> {
         // Files are counted as they go by and only the largest are kept, so a
         // folder of a million takes no more memory than an empty one.
@@ -429,6 +454,7 @@ impl Scanner {
             out.unreadable = 1;
             return Some(out);
         }
+        out.unreadable = u32::from(o.cut_short);
         (out.file_count, out.file_bytes, out.size) = (file_count, file_bytes, file_bytes);
         let files = top.into_sorted_vec().into_iter();
         out.files = files.map(|Reverse((size, Reverse(name)))| FileEntry { name, size }).collect();
@@ -458,7 +484,7 @@ impl Scanner {
             out.unreadable += s.unreadable;
             dirs = dirs.saturating_add(s.dirs);
             oldest = Some(oldest.map_or(s.at, |t| t.min(s.at)));
-            if !self.interval.is_zero() && now - s.at > self.interval.as_secs() as i64 {
+            if !self.interval.is_zero() && (now - s.at > self.interval.as_secs() as i64 || s.at > now) {
                 jobs.push(self.job(&o, raw, Kind::Stale, false));
             }
             out.dirs.push(DirEntry { name, size: s.size, pending: false, prev: s.prev.into() });
@@ -468,7 +494,9 @@ impl Scanner {
 
         let roots = self.root_keys();
         let mut cache = lock(&self.cache);
-        cache.prune(&key, &present, &roots);
+        if !o.cut_short {
+            cache.prune(&key, &present, &roots);
+        }
         cache.opened(&key, now);
         if out.pending == 0 {
             // All there, so the folder's own size is as fresh as its oldest
@@ -491,13 +519,24 @@ impl Scanner {
     /// ones measured a moment ago are left alone.
     pub fn rescan(self: &Arc<Self>, root: usize, rel: &str) -> Option<Status> {
         let o = self.open(root, rel, |_, _| {})?;
-        let cached = lock(&self.cache).children(&roots::key(&o.path.to_string_lossy()));
-        let recent = unix_time() as i64 - self.min_rescan.as_secs() as i64;
+        let key = roots::key(&o.path.to_string_lossy());
+        let cached = lock(&self.cache).children(&key);
+        let now = unix_time() as i64;
+        let recent = now - self.min_rescan.as_secs() as i64;
         let due = o.dirs.iter().filter(|name| {
             let s = cached.get(&name_key(&String::from_utf8_lossy(name)));
-            s.is_none_or(|s| s.at <= recent)
+            s.is_none_or(|s| s.at <= recent || s.at > now)
         });
-        self.enqueue(due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect());
+        let jobs: Vec<_> = due.map(|name| self.job(&o, name, Kind::Urgent, true)).collect();
+        if jobs.is_empty() {
+            // Its files have just been read, but no walk will say so to the
+            // folders above. The index is in use while there is one, and that
+            // can take an hour.
+            let mut suspect = lock(&self.suspect);
+            suspect.retain(|k| *k != key);
+            suspect.push(key);
+        }
+        self.enqueue(jobs);
         Some(self.status())
     }
 
@@ -553,14 +592,27 @@ impl Scanner {
         // It never goes back to normal: Linux lets nobody raise a priority
         // again, so the thread ends with the queue.
         sys::yield_to_others(false);
-        let (mut idle, mut saved) = (false, Instant::now());
-        while let Some((key, job, cancel)) = self.next() {
+        let (mut idle, mut saved, mut meter) = (false, Instant::now(), None);
+        while let Some((key, job, cancel)) = self.next(&mut meter) {
             let background = job.kind == Kind::Background;
             if idle != background {
                 idle = background;
                 sys::yield_to_others(idle);
+                meter = None; // the two are not measured alike
             }
-            self.walk_one(&key, &job, &cancel);
+            let meter = meter.get_or_insert_with(Meter::new);
+            // The panic has been printed. One folder it cannot get through must
+            // not be the end of measuring all others.
+            let walk = AssertUnwindSafe(|| self.walk_one(&key, &job, &cancel, meter));
+            if panic::catch_unwind(walk).is_err() {
+                // Nor be tried over and over: it is due again when any other
+                // would be, and until then the page says it is incomplete.
+                let mut cache = lock(&self.cache);
+                let s = cache.get(&key).unwrap_or_default();
+                cache.put(&key, Sized { at: unix_time() as i64, unreadable: s.unreadable.max(1), ..s });
+                drop(cache);
+                lock(&self.state).queue.current = None;
+            }
             if saved.elapsed() > SAVE_EVERY {
                 self.save();
                 saved = Instant::now();
@@ -570,7 +622,7 @@ impl Scanner {
 
     /// Takes the next folder to walk. When there is none to start now, the
     /// cache is saved and the thread is done.
-    fn next(&self) -> Option<(String, Job, Arc<Cancel>)> {
+    fn next(&self, meter: &mut Option<Meter>) -> Option<(String, Job, Arc<Cancel>)> {
         loop {
             let kind = lock(&self.state).queue.next_kind();
             let held = kind == Some(Kind::Background) && dir::disk_busy();
@@ -579,6 +631,13 @@ impl Scanner {
             }
             let mut s = lock(&self.state);
             if s.closed || s.queue.next_kind().is_none() || held && s.queue.next_kind() == kind {
+                if meter.is_some() {
+                    // It makes room in memory once more as it goes, and what
+                    // two threads ask for at a time could be more than there is.
+                    drop(s);
+                    *meter = None;
+                    continue;
+                }
                 s.walking = false;
                 return None;
             }
@@ -596,17 +655,28 @@ impl Scanner {
         }
     }
 
-    fn walk_one(&self, key: &str, job: &Job, cancel: &Cancel) {
+    fn walk_one(&self, key: &str, job: &Job, cancel: &Cancel, meter: &mut Meter) {
         let started = unix_time() as i64;
         let excluded = lock(&self.excluded).clone();
+        if excluded.iter().any(|e| below(e, key)) {
+            lock(&self.state).queue.current = None; // it was not when it was queued
+            return;
+        }
         let mut index = lock(&self.index);
+        for k in std::mem::take(&mut *lock(&self.suspect)) {
+            if let Some(store) = &*index {
+                store.forget(&k);
+                store.forget_above(&k);
+            }
+        }
         let share = if job.kind == Kind::Background { Share::Background } else { Share::Cpu(&self.cpu) };
         let found = Walk {
             depth: self.tree_depth,
             excluded: &excluded,
             progress: &self.done,
-            pace: Pace::new(cancel, share),
+            pace: Pace::new(cancel, share, meter),
             racy: walk::RACY,
+            doubt: walk::DOUBT,
             index: index.as_mut(),
             warn: &|e| {
                 if !self.index_failed.swap(true, Relaxed) {
@@ -625,12 +695,14 @@ impl Scanner {
             Err(walk::Failure::Gone) => Some(vec![Node { unreadable: 1, dirs: 1, ..Node::default() }]),
         };
         // Given up on as it finished, it still is: folders in it may have been
-        // queued since.
+        // queued since, or left out, which is settled with the cache locked.
+        let roots = self.root_keys();
+        let mut cache = lock(&self.cache);
         let nodes = nodes.filter(|_| !cancel.is_set());
         if let Some(nodes) = &nodes {
-            let roots = self.root_keys();
-            lock(&self.cache).store(key, nodes, started, &roots);
+            cache.store(key, nodes, started, &roots);
         }
+        drop(cache);
         let mut s = lock(&self.state);
         if nodes.is_some() {
             s.updated_at = Some(unix_time());
@@ -658,7 +730,9 @@ impl Scanner {
         let mut s = lock(&self.state);
         s.idle = !watching;
         if !watching {
-            s.queue.drop_stale();
+            // A page opened for ten seconds in the morning would otherwise have
+            // every folder on it walked for an empty room.
+            s.queue.drop_all(Kind::Stale);
             let walking = s.walking;
             drop(s);
             if !walking {

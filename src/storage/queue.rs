@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::pace::Cancel;
-use super::{join, parent};
+use super::{below, join, parent};
 
 /// Why a folder is walked.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -115,12 +115,30 @@ impl Queue {
         }
     }
 
-    /// Stops a background walk and puts it back, to start over later.
+    /// Has a background walk start over later.
     fn make_way(&mut self) {
-        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == Kind::Background && !c.cancel.is_set()) {
+        if self.current.as_ref().is_some_and(|c| c.job.kind == Kind::Background) {
+            self.put_back();
+        }
+    }
+
+    /// Has the walk under way start over if any of these folders has to do with
+    /// it, since whether they are left out has changed.
+    pub fn start_over(&mut self, changed: &[&String]) {
+        let related = |c: &Current| changed.iter().any(|k| below(&c.key, k) || below(k, &c.key));
+        if self.current.as_ref().is_some_and(related) {
+            self.calls += 1;
+            self.put_back();
+        }
+    }
+
+    /// Stops the walk under way and puts it back, ahead of its kind.
+    fn put_back(&mut self) {
+        if let Some(c) = self.current.as_ref().filter(|c| !c.cancel.is_set()) {
             c.cancel.cancel();
             let (key, job) = (c.key.clone(), c.job.clone());
-            self.add_one(key, job, (2, -self.calls, 0));
+            let turn = (Kind::Urgent as u8 - job.kind as u8, -self.calls, 0);
+            self.add_one(key, job, turn);
         }
     }
 
@@ -170,13 +188,11 @@ impl Queue {
         self.current.as_ref()
     }
 
-    /// Gives up on every walk that would only refresh a size already known. A
-    /// page opened for ten seconds in the morning would otherwise have every
-    /// folder on it walked for an empty room.
-    pub fn drop_stale(&mut self) {
+    /// Gives up on every walk of one kind.
+    pub fn drop_all(&mut self, kind: Kind) {
         let turns = &mut self.turns;
-        self.jobs.retain(|_, (turn, job)| job.kind != Kind::Stale || turns.remove(turn).is_none());
-        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == Kind::Stale) {
+        self.jobs.retain(|_, (turn, job)| job.kind != kind || turns.remove(turn).is_none());
+        if let Some(c) = self.current.as_ref().filter(|c| c.job.kind == kind) {
             c.cancel.cancel();
         }
     }
@@ -259,6 +275,24 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_starts_over_ahead_of_its_kind() {
+        let mut q = Queue::default();
+        add(&mut q, Stale, true, &["/a", "/b"]);
+        q.next();
+        add(&mut q, Urgent, false, &["/c"]);
+        q.start_over(&[&key("/b"), &key("/ab"), &key("/c/a")]);
+        assert!(!q.current.as_ref().unwrap().cancel.is_set(), "none of them is in it");
+        q.start_over(&[&key("/b"), &key("/a/x/y")]);
+        assert!(q.current.as_ref().unwrap().cancel.is_set());
+        assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
+        q.start_over(&[&key("/a/x/y")]);
+        assert_eq!(list(&q).len(), 3, "it only does so once");
+        q.next();
+        q.start_over(&[&key("/")]);
+        assert_eq!(list(&q), ["/c u", "/a s!", "/b s!"]);
+    }
+
+    #[test]
     fn a_walk_does_not_cover_another_disk() {
         let mut q = Queue::default();
         let on = |dev, path: &str| (key(path), Job { dev, ..job(Urgent, false) });
@@ -299,11 +333,11 @@ mod tests {
         add(&mut q, Background, false, &["/d"]);
         q.next();
         q.next();
-        q.drop_stale();
+        q.drop_all(Stale);
         assert_eq!(list(&q), ["/d b"]);
         assert!(q.current.as_ref().unwrap().cancel.is_set());
         q.next();
-        q.drop_stale();
+        q.drop_all(Stale);
         assert!(!q.current.as_ref().unwrap().cancel.is_set());
     }
 

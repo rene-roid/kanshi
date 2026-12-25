@@ -6,7 +6,7 @@
 //! user's profile folder and every other fixed drive. Explicit entries replace
 //! that, and the word "auto" mixes the defaults back in.
 
-use std::path::{MAIN_SEPARATOR, Path};
+use std::path::{Component, MAIN_SEPARATOR, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -73,24 +73,25 @@ impl Resolver {
     }
 
     /// Reads "label=path" or a bare path, which is labelled with itself as
-    /// seen from the host. Inside a container, a host path that does not exist
-    /// there is looked up under the host root instead, so an old "/mnt/data"
-    /// entry keeps working after its dedicated volume is gone.
+    /// seen from the host. A folder there is comes first, since its name can
+    /// have a = in it too.
     fn explicit(&self, entry: &str) -> Root {
         let (label, path) = match entry.split_once('=') {
+            _ if self.find(entry).is_some() => ("", entry),
             Some((label, path)) if !path.is_empty() => (label, path),
             Some((path, _)) => ("", path),
             None => ("", entry),
         };
-        let mut path = path.to_string();
-        if !self.host_root.is_empty() && !within(&self.host_root, &path) && !Path::new(&path).is_dir() {
-            let hosted = format!("{}{path}", self.host_root);
-            if Path::new(&hosted).is_dir() {
-                path = hosted;
-            }
-        }
+        let path = self.find(path).unwrap_or_else(|| path.to_string());
         let label = if label.is_empty() { self.host_path(&path).to_string() } else { label.to_string() };
         Root { label, path }
+    }
+
+    /// Where a folder can be read. Inside a container, a host path that does
+    /// not exist there is looked up under the host root instead, so an old
+    /// "/mnt/data" entry keeps working after its dedicated volume is gone.
+    fn find(&self, path: &str) -> Option<String> {
+        [path.to_string(), self.container_path(path)].into_iter().find(|p| Path::new(p).is_dir())
     }
 
     /// Strips the host root, turning "/hostfs/mnt/data" into "/mnt/data".
@@ -98,9 +99,9 @@ impl Resolver {
         if self.host_root.is_empty() || !within(&self.host_root, path) {
             return path;
         }
-        match &path[self.host_root.len()..] {
-            "" => "/",
-            rest => rest,
+        match path.get(self.host_root.len()..) {
+            Some("") => "/",
+            rest => rest.unwrap_or(path),
         }
     }
 
@@ -110,6 +111,41 @@ impl Resolver {
             return path.to_string();
         }
         format!("{}{path}", self.host_root)
+    }
+
+    /// Where a host path leads with the links in it followed. In a container
+    /// the kernel cannot be asked: what a link points to is a place on the
+    /// host, and it would look for it in the container.
+    #[cfg(target_os = "linux")]
+    pub fn followed(&self, path: &str) -> PathBuf {
+        let top = Path::new(if self.host_root.is_empty() { "/" } else { &self.host_root });
+        let names = |p: &Path| -> Vec<_> {
+            let names = p.components().filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir));
+            names.map(|c| c.as_os_str().to_owned()).rev().collect()
+        };
+        let far = far_mounts(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default());
+        let (mut out, mut left, mut links) = (top.to_path_buf(), names(Path::new(self.host_path(path))), 0);
+        while let Some(name) = left.pop() {
+            if name == ".." {
+                if out != top {
+                    out.pop();
+                }
+                continue;
+            }
+            out.push(name);
+            if links < 40
+                && !far.iter().any(|m| out.starts_with(m))
+                && let Ok(to) = std::fs::read_link(&out)
+            {
+                links += 1;
+                out.pop();
+                if to.is_absolute() {
+                    out = top.to_path_buf();
+                }
+                left.extend(names(&to));
+            }
+        }
+        out
     }
 }
 
@@ -123,11 +159,26 @@ pub fn within(dir: &str, path: &str) -> bool {
     }
 }
 
-/// Normalises a path for comparison: no doubled or trailing separators, and on
-/// Windows lower case, since NTFS treats C:\Users and c:\users as one folder.
+/// A path without doubled or trailing separators, and with every ".." worked
+/// out.
+pub fn clean(path: &str) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in Path::new(path).components() {
+        match c {
+            Component::ParentDir if out.file_name().is_some() => {
+                out.pop();
+            }
+            Component::ParentDir if out.has_root() => {} // there is nothing above
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Normalises a path for comparison: clean, and on Windows lower case, since
+/// NTFS treats C:\Users and c:\users as one folder.
 pub fn key(path: &str) -> String {
-    let p: std::path::PathBuf = Path::new(path).components().collect();
-    let p = p.to_string_lossy().into_owned();
+    let p = clean(path).to_string_lossy().into_owned();
     if cfg!(windows) { p.to_lowercase().replace('/', "\\") } else { p }
 }
 
@@ -229,6 +280,20 @@ mod linux {
             })
             .map(|(point, _)| point)
             .collect()
+    }
+
+    /// Where looking anything up may take for ever, with a server gone.
+    pub fn far_mounts(mountinfo: &str) -> Vec<String> {
+        let far = |kind: &str| {
+            let known = ["9p", "afs", "autofs", "ceph", "cifs", "smb3"];
+            kind.starts_with("nfs") || kind.starts_with("fuse") || known.contains(&kind)
+        };
+        let points = mountinfo.lines().filter_map(|line| {
+            let (pre, post) = line.split_once(" - ")?;
+            let point = pre.split(' ').nth(4)?;
+            far(post.split(' ').next()?).then(|| unescape(point))
+        });
+        points.collect()
     }
 
     /// Reverses mountinfo's octal escapes ("\040" is a space).
@@ -337,6 +402,24 @@ mod tests {
     }
 
     #[test]
+    fn paths_are_written_one_way() {
+        let base = if cfg!(windows) { "c:/" } else { "/" };
+        for (path, clean) in [
+            ("a//b/", "a/b"),
+            ("a/./b/.", "a/b"),
+            ("x/../a/y/z/../../b", "a/b"),
+            ("../../a", "a"),
+            ("a/..", ""),
+            ("a/..b", "a/..b"),
+        ] {
+            let clean = format!("{base}{clean}").replace('/', std::path::MAIN_SEPARATOR_STR);
+            assert_eq!(key(&format!("{base}{path}")), clean);
+        }
+        let up = Path::new("..").join("..").join("a");
+        assert_eq!(key("../../b/../a"), up.to_str().unwrap());
+    }
+
+    #[test]
     fn automatic_roots_exist_and_have_a_size() {
         let r = Resolver::new(vec!["auto".into()], String::new());
         for root in r.roots().iter() {
@@ -374,6 +457,49 @@ mod tests {
 ";
         assert_eq!(mounts_under("/mnt", info), ["/mnt", "/mnt/data", "/mnt/nas", "/mnt/usb drive"]);
         assert_eq!(mounts_under("/hostfs/mnt", info), ["/hostfs/mnt/data"]);
+        assert_eq!(far_mounts(info), ["/mnt/nas"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn links_lead_to_where_they_do_on_the_host() {
+        use std::os::unix::fs::symlink;
+        let dir = crate::testing::TempDir::new();
+        let host = dir.path().to_str().unwrap().to_string();
+        std::fs::create_dir_all(dir.path().join("srv/real/x")).unwrap();
+        let link = |to: &str, name: &str| symlink(to, dir.path().join(name)).unwrap();
+        link("/srv/real", "data");
+        link("../../data/x", "srv/x");
+        link("circle", "circle");
+        let r = Resolver::new(vec![], host.clone());
+        for (path, leads) in [
+            ("/data", "srv/real"),
+            ("/data/x/gone/..", "srv/real/x"),
+            ("/srv/x", "srv/real/x"),
+            ("/srv/real", "srv/real"),
+            ("/circle/x", "circle/x"),
+            ("/", ""),
+        ] {
+            assert_eq!(r.followed(path), dir.path().join(leads), "{path}");
+        }
+        assert_eq!(r.followed(&format!("{host}/data/x")), dir.path().join("srv/real/x"));
+
+        // Without a host root that link means /srv/real.
+        let r = Resolver::new(vec![], String::new());
+        link("srv/real", "relative");
+        assert_eq!(r.followed(&format!("{host}/relative/x")), dir.path().join("srv/real/x"));
+        assert_eq!(r.followed(&format!("{host}/data/x")), Path::new("/srv/real/x"));
+    }
+
+    #[test]
+    fn a_folder_can_have_an_equals_sign_in_its_name() {
+        let dir = crate::testing::TempDir::new();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+        std::fs::create_dir_all(path("a=b")).unwrap();
+        let spec = vec![path("a=b"), format!("Films={}", path("a=b/gone"))];
+        let r = Resolver::new(spec, String::new());
+        let root = |label: String, path: String| Root { label, path };
+        assert_eq!(*r.roots(), [root(path("a=b"), path("a=b")), root("Films".into(), path("a=b/gone"))]);
     }
 
     #[cfg(target_os = "linux")]

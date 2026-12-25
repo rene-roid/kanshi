@@ -15,6 +15,7 @@ use super::dir::{SEPARATOR, name_key};
 use super::walk::Node;
 use super::{below, join};
 use crate::config::replace_file;
+use crate::vitals::unix_time;
 
 /// Changed whenever the file changes shape. An older one is dropped and built
 /// up again.
@@ -62,33 +63,59 @@ pub struct Cache {
     path: Option<PathBuf>,
     data: Option<Data>,
     dirty: bool,
+    /// The file is there and could not be read, so `data` is only what has
+    /// been learnt since.
+    unread: bool,
 }
 
 impl Cache {
     /// A path that cannot be written to is reported now, not after the first
-    /// walk.
+    /// walk. So is a file that cannot be read, which is left as it is.
     pub fn open(path: PathBuf) -> io::Result<Cache> {
-        let mut c = Cache { path: Some(path), data: None, dirty: false };
-        c.data();
+        let mut c = Cache { path: Some(path), ..Cache::default() };
+        c.load()?;
         c.dirty = true;
         c.save()?;
         Ok(c)
     }
 
+    /// Reads the file back, if it has to be. Only one that is not there, or
+    /// makes no sense, counts as empty.
+    fn load(&mut self) -> io::Result<()> {
+        if self.data.is_some() && !self.unread {
+            return Ok(());
+        }
+        self.unread = true;
+        let raw = match self.path.as_ref().map(fs::read) {
+            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            raw => raw.and_then(Result::ok),
+        };
+        self.unread = false;
+        let mut data = raw.and_then(|raw| decode(&raw)).unwrap_or_default();
+        let since = self.data.take().unwrap_or_default();
+        data.folders.extend(since.folders);
+        data.opened.extend(since.opened);
+        self.data = Some(data);
+        Ok(())
+    }
+
     fn data(&mut self) -> &mut Data {
-        self.data.get_or_insert_with(|| {
-            let raw = self.path.as_ref().and_then(|p| fs::read(p).ok());
-            raw.and_then(|raw| decode(&raw)).unwrap_or_default()
-        })
+        let _ = self.load(); // tried again the next time, and before it is saved
+        self.data.get_or_insert_default()
     }
 
     /// Writes the file if anything has changed. If that fails it stays marked
     /// as changed, so the next one tries again.
     pub fn save(&mut self) -> io::Result<()> {
+        if self.dirty {
+            self.load()?;
+        }
         let (Some(path), Some(data), true) = (&self.path, &mut self.data, self.dirty) else { return Ok(()) };
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
+        let now = unix_time() as i64;
+        data.opened.retain(|_, at| lately(*at, now));
         replace_file(path, &encode(data))?;
         self.dirty = false;
         Ok(())
@@ -177,25 +204,27 @@ impl Cache {
     /// again, most recently listed first, and when the next one will be.
     pub fn due(&mut self, now: i64, interval: Duration) -> (Vec<String>, Option<i64>) {
         let data = self.data();
-        let known = data.opened.len();
-        data.opened.retain(|_, at| now - *at < OPENED_FOR);
-        let forgot = data.opened.len() != known;
-        let mut lately: Vec<_> = data.opened.iter().collect();
-        lately.sort_by_key(|(_, at)| -**at);
+        let mut opened: Vec<_> = data.opened.iter().filter(|(_, at)| lately(**at, now)).collect();
+        opened.sort_by_key(|(_, at)| -**at);
         let (mut due, mut next) = (Vec::new(), None);
-        for (dir, _) in lately {
+        for (dir, _) in opened {
             for (name, s) in children(&data.folders, dir) {
                 let at = s.at + refresh_after(s.dirs, interval);
-                if at <= now {
+                if at <= now || s.at > now {
                     due.push(join(dir, name));
                 } else {
                     next = Some(next.map_or(at, |n: i64| n.min(at)));
                 }
             }
         }
-        self.dirty |= forgot;
         (due, next)
     }
+}
+
+/// Whether a folder listed at `at` is still worth keeping fresh, and so worth
+/// remembering.
+fn lately(at: i64, now: i64) -> bool {
+    (now - at).abs() < OPENED_FOR // the clock may have been ahead
 }
 
 /// How old a size may get before it is measured again with nobody looking. A
@@ -319,11 +348,13 @@ mod tests {
         let dir = TempDir::new();
         let path = dir.path().join("sub/cache");
         let mut c = Cache::open(path.clone()).unwrap();
+        let now = unix_time() as i64;
         let s = Sized { size: 1 << 40, unreadable: 3, dirs: 9, at: 1_800_000_000, prev: Some((7, 1_700_000_000)) };
         c.put(&key("home/año"), s);
         c.put(&key("home/añadido"), Sized { prev: None, ..s });
         c.put(&key(""), Sized::default());
-        c.opened(&key("home"), 1_800_000_000);
+        c.opened(&key("home"), now - 13 * 86_400);
+        c.opened(&key("srv"), now - 14 * 86_400);
         c.rest();
         assert!(c.data.is_some(), "not before it is saved");
         c.save().unwrap();
@@ -332,7 +363,7 @@ mod tests {
         for mut c in [c, Cache::open(path.clone()).unwrap()] {
             assert_eq!(c.get(&key("home/año")), Some(s));
             assert_eq!(c.get(&key("home/añadido")), Some(Sized { prev: None, ..s }));
-            assert_eq!(c.data().opened.get(&key("home")), Some(&1_800_000_000));
+            assert_eq!(c.data().opened, BTreeMap::from([(key("home"), now - 13 * 86_400)]), "the other is forgotten");
             assert_eq!(c.children(&key("home")).len(), 2);
         }
 
@@ -342,6 +373,38 @@ mod tests {
             assert!(keys(&mut Cache::open(path.clone()).unwrap()).is_empty());
         }
         assert!(Cache::open(dir.file("file", 1).join("cache")).is_err());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept() {
+        let dir = TempDir::new();
+        let (path, aside) = (dir.path().join("cache"), dir.path().join("aside"));
+        let mut c = Cache::open(path.clone()).unwrap();
+        c.put(&key("a/x"), Sized { size: 5, ..Sized::default() });
+        c.put(&key("a/y"), Sized { size: 6, ..Sized::default() });
+        c.save().unwrap();
+        c.rest();
+        // A folder in its place cannot be read, whoever asks.
+        fs::rename(&path, &aside).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(c.get(&key("a/x")), None);
+        c.put(&key("a/y"), Sized { size: 7, ..Sized::default() });
+        assert!(c.save().is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(&aside, &path).unwrap();
+        c.save().unwrap();
+        for mut c in [c, Cache::open(path.clone()).unwrap()] {
+            assert_eq!(["a/x", "a/y"].map(|k| c.get(&key(k)).map(|s| s.size)), [Some(5), Some(7)]);
+        }
+
+        // Replacing it would work here, and is not done.
+        #[cfg(unix)]
+        {
+            let circle = dir.path().join("circle");
+            std::os::unix::fs::symlink("circle", &circle).unwrap();
+            assert!(Cache::open(circle.clone()).is_err());
+            assert!(fs::symlink_metadata(&circle).unwrap().is_symlink());
+        }
     }
 
     #[test]
@@ -392,15 +455,17 @@ mod tests {
         c.put(&key("a/new"), sized(1, 10));
         c.put(&key("a/huge"), sized(23, 700_000));
         c.put(&key("a/new/deeper"), sized(50, 10));
+        c.put(&key("b/ahead"), sized(-1, 10));
         c.put(&key("b/x"), sized(5, 10));
         c.put(&key("c/x"), sized(5, 10));
         assert_eq!(c.due(now, six), (vec![], None));
         c.opened(&key("a"), now - 10 * 86_400);
         c.opened(&key("b"), now - 86_400);
         c.opened(&key("c"), now - 15 * 86_400);
+        c.put(&key("top"), sized(5, 10));
+        c.opened(&key(""), now + 15 * 86_400); // as the clock had it for a while
         let (due, next) = c.due(now, six);
-        assert_eq!(due, [key("b/x"), key("a/old")]);
+        assert_eq!(due, [key("b/ahead"), key("b/x"), key("a/old")]);
         assert_eq!(next, Some(now + HOUR), "the huge one, a day after it was last measured");
-        assert!(c.dirty && !c.data().opened.contains_key(&key("c")));
     }
 }

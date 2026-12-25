@@ -13,6 +13,7 @@ mod words;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use api::{Address, Conn, Error, Events};
@@ -35,6 +36,9 @@ const PATIENCE: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 50
 const RELIST: Duration = Duration::from_secs(3600);
 /// The count of failed health checks goes up without an event.
 const RECOUNT: Duration = Duration::from_secs(60);
+/// A container the daemon could not describe is asked about again, though not
+/// soon: one it hangs over costs a reading all of PATIENCE.
+const RETRY_FAILED: Duration = Duration::from_secs(300);
 
 /* ── wire payload ───────────────────────────────────────────────────────── */
 
@@ -102,6 +106,23 @@ pub struct Port {
     pub ip: String,
 }
 
+impl Container {
+    fn named(id: &str, name: &str, labels: Option<&Labels>) -> Container {
+        // Runtipi names containers <project>-<service>-1, so at phone width
+        // three Immich containers all truncate to the same thing. The Compose
+        // label has the service's name on its own.
+        let full_name = name.trim_start_matches('/').to_string();
+        let (service, project) = labels.map_or(("", ""), |l| (&l.service, &l.project));
+        Container {
+            id: id.chars().take(12).collect(),
+            name: if service.is_empty() { full_name.clone() } else { service.into() },
+            full_name,
+            project: project.into(),
+            ..Container::default()
+        }
+    }
+}
+
 fn is_false(b: &bool) -> bool {
     !b
 }
@@ -111,10 +132,16 @@ fn is_zero(n: &u64) -> bool {
 
 /* ── what the daemon says ───────────────────────────────────────────────── */
 
-#[derive(Deserialize)]
+/// GET /containers/json. Only the ID is needed, but it is all there is to show
+/// of a container until it has been described, or when it cannot be.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
 struct Listed {
-    #[serde(rename = "Id")]
     id: String,
+    names: Option<Vec<String>>,
+    state: String,
+    status: String,
+    labels: Option<Labels>,
 }
 
 /// GET /containers/{id}/json. State.Error and what a health check printed are
@@ -193,9 +220,13 @@ struct Binding {
 #[derive(Default)]
 struct Entry {
     details: Details,
-    /// The parts of the reading that only change along with the details.
+    /// The parts of the reading that only change along with the details, or
+    /// what the list says while there are none.
     row: Container,
+    described: bool,
     looked_at: Option<Instant>,
+    /// The last time it was looked at nothing came of it.
+    failed: bool,
     #[cfg(target_os = "linux")]
     books: Option<usage::Books>,
     last: Option<(Instant, Usage)>,
@@ -205,6 +236,7 @@ struct Entry {
 type Used = BTreeMap<String, Option<(Instant, Usage)>>;
 
 struct Session {
+    address: Address,
     conn: Conn,
     events: Events,
     version: String,
@@ -212,6 +244,13 @@ struct Session {
     /// Containers something happened to.
     changed: BTreeSet<String>,
     listed_at: Instant,
+}
+
+/// What there is on this machine to be used.
+#[derive(Clone, Copy, Default)]
+pub struct Machine {
+    pub cores: usize,
+    pub memory: u64,
 }
 
 pub struct Client {
@@ -243,16 +282,15 @@ impl Client {
         self.session = None;
     }
 
-    /// `memory` is what the machine has, which is every container's limit
-    /// unless it has one of its own.
-    pub fn sample(&mut self, memory: u64) -> Report {
+    /// `machine` is every container's limit unless it has one of its own.
+    pub fn sample(&mut self, machine: Machine) -> Report {
         if let Some((until, report)) = &self.held {
             if Instant::now() < *until {
                 return report.clone();
             }
             self.held = None;
         }
-        match self.try_sample(memory) {
+        match self.try_sample(machine) {
             Ok(report) => report,
             Err(e) => {
                 self.session = None;
@@ -276,6 +314,7 @@ impl Client {
                     }
                     Error::Timeout => "Docker did not answer in time.".into(),
                     Error::Status(code, why) => format!("Docker failed: {why} ({code})"),
+                    Error::Garbled(why) => format!("Docker failed: {why}"),
                     Error::Broken(why) => {
                         wait = None;
                         format!("Docker failed: {why}")
@@ -287,7 +326,7 @@ impl Client {
         }
     }
 
-    fn try_sample(&mut self, memory: u64) -> Result<Report, Error> {
+    fn try_sample(&mut self, machine: Machine) -> Result<Report, Error> {
         let address = self.address.clone().map_err(Error::Absent)?;
         // A daemon that restarted since the last reading ends the event
         // stream; everything is asked for anew at once.
@@ -305,8 +344,8 @@ impl Client {
             }
         };
         s.look_at_changed(&self.host_root)?;
-        let used = s.usage(&address, self.parallel);
-        Ok(s.report(used, memory))
+        let used = s.usage(self.parallel);
+        Ok(s.report(used, machine))
     }
 }
 
@@ -331,6 +370,7 @@ impl Session {
             r => r,
         }?;
         let mut s = Session {
+            address: address.clone(),
             conn,
             events,
             version,
@@ -348,12 +388,37 @@ impl Session {
     fn list(&mut self) -> Result<(), Error> {
         let path = format!("/v{}/containers/json?all=true", self.version);
         // Slow on a busy machine with many containers, and rare.
-        let ids: Vec<Listed> = self.conn.get(&path, Instant::now() + 3 * PATIENCE)?;
-        let ids: BTreeSet<String> = ids.into_iter().map(|c| c.id).collect();
-        self.containers.retain(|id, _| ids.contains(id));
-        self.changed.extend(ids.into_iter().filter(|id| !self.containers.contains_key(id)));
+        let list: Vec<Listed> = self.ask(&path, 3 * PATIENCE)?;
+        let mut before = std::mem::take(&mut self.containers);
+        for c in list {
+            let id = c.id.clone();
+            let old = before.remove(&id);
+            let failed = old.as_ref().filter(|e| e.failed).and_then(|e| e.looked_at);
+            let entry = match old {
+                Some(e) if e.described && (failed.is_none() || e.row.state == c.state) => e,
+                _ => {
+                    if failed.is_none() {
+                        self.changed.insert(id.clone());
+                    }
+                    Entry { failed: failed.is_some(), looked_at: failed, ..Entry::listed(c) }
+                }
+            };
+            self.containers.insert(id, entry);
+        }
         self.listed_at = Instant::now();
         Ok(())
+    }
+
+    /// Asks one question. A connection that was closed while there was nothing
+    /// to ask, as a proxy in between does, is opened again.
+    fn ask<T: DeserializeOwned>(&mut self, path: &str, patience: Duration) -> Result<T, Error> {
+        match self.conn.get(path, Instant::now() + patience) {
+            Err(Error::Broken(_)) => {
+                self.conn = Conn::open(&self.address, Instant::now() + PATIENCE)?;
+                self.conn.get(path, Instant::now() + patience)
+            }
+            r => r,
+        }
     }
 
     /// Takes note of what happened since the last reading.
@@ -367,8 +432,9 @@ impl Session {
             }
         }
         for (id, c) in &self.containers {
-            let stale = c.looked_at.is_none_or(|t| t.elapsed() >= RECOUNT);
-            if stale && c.details.state.health() == Some("unhealthy") {
+            let every = if c.failed { RETRY_FAILED } else { RECOUNT };
+            let stale = c.looked_at.is_none_or(|t| t.elapsed() >= every);
+            if stale && (c.failed || c.details.state.health() == Some("unhealthy")) {
                 self.changed.insert(id.clone());
             }
         }
@@ -378,33 +444,55 @@ impl Session {
         Ok(())
     }
 
-    /// Asks for the details of every container something happened to.
+    /// Asks for the details of every container something happened to. When that
+    /// takes long, the rest is left for the next reading.
     fn look_at_changed(&mut self, host_root: &str) -> Result<(), Error> {
-        while let Some(id) = self.changed.first().cloned() {
+        let start = Instant::now();
+        let mut failed = false;
+        while let Some(id) = self.changed.first().filter(|_| start.elapsed() < PATIENCE / 2).cloned() {
             let path = format!("/v{}/containers/{id}/json", self.version);
-            match self.conn.get::<Details>(&path, Instant::now() + PATIENCE) {
-                Ok(details) => self.containers.entry(id.clone()).or_default().update(&id, details, host_root),
-                // Gone in the meantime.
-                Err(Error::Status(404, _)) => drop(self.containers.remove(&id)),
-                // One the daemon cannot describe must not hide the others.
-                Err(Error::Status(..)) => {}
-                Err(e) => return Err(e),
-            }
+            let answer = self.ask::<Details>(&path, PATIENCE);
             self.changed.remove(&id);
+            // One the daemon cannot describe must not hide the others.
+            let lost = match answer {
+                Ok(details) => {
+                    self.containers.entry(id.clone()).or_default().update(&id, details, host_root);
+                    continue;
+                }
+                // Gone in the meantime.
+                Err(Error::Status(404, _)) => {
+                    self.containers.remove(&id);
+                    continue;
+                }
+                Err(Error::Status(..) | Error::Garbled(_)) => false,
+                Err(Error::Timeout | Error::Broken(_)) => true,
+                Err(e) => return Err(e),
+            };
+            let c = self.containers.entry(id).or_default();
+            (c.failed, c.looked_at) = (true, Some(Instant::now()));
+            failed = true;
+            // It hangs over this one, or hangs up. As long as it answers
+            // anything else that says nothing about the others.
+            if lost {
+                self.conn = Conn::open(&self.address, Instant::now() + PATIENCE)?;
+                self.conn.api_version(Instant::now() + PATIENCE)?;
+                break;
+            }
         }
-        Ok(())
+        // What the list says of those is all there is to show.
+        if failed { self.list() } else { Ok(()) }
     }
 
     /// What every running container has used so far, in the order they are
     /// kept in.
-    fn usage(&mut self, address: &Address, parallel: usize) -> Used {
+    fn usage(&mut self, parallel: usize) -> Used {
         let mut out = BTreeMap::new();
         let mut ask = Vec::new();
         for (id, c) in self.containers.iter().filter(|(_, c)| c.details.state.status == "running") {
             #[cfg(target_os = "linux")]
             if let Some(b) = &c.books {
                 let used = b.read().map(|u| (Instant::now(), u));
-                if used.is_none() {
+                if used.is_none() && !c.failed {
                     // It stopped a moment ago; the event is on its way.
                     self.changed.insert(id.clone());
                 }
@@ -420,7 +508,7 @@ impl Session {
         for ids in ask.chunks(parallel.max(1)) {
             let deadline = Instant::now() + PATIENCE;
             while conns.len() < ids.len() {
-                match Conn::open(address, deadline) {
+                match Conn::open(&self.address, deadline) {
                     Ok(c) => conns.push(c),
                     Err(_) => return out,
                 }
@@ -429,22 +517,29 @@ impl Session {
             let sent: Vec<bool> =
                 ids.iter().zip(&mut conns).map(|(id, c)| c.send(&stats(id), deadline).is_ok()).collect();
             for ((id, c), sent) in ids.iter().zip(&mut conns).zip(sent) {
+                // One it never answers for must not cost the others theirs.
+                let deadline = deadline.max(Instant::now() + PATIENCE / 100);
                 let used = if sent { c.receive::<Stats>(deadline).ok() } else { None };
                 out.insert(id.clone(), used.map(|s| (Instant::now(), s.usage())));
+            }
+            // An answer that is still to come must not be taken for the next.
+            if ids.iter().any(|id| out[id].is_none()) {
+                conns.clear();
             }
         }
         out
     }
 
-    fn report(&mut self, mut used: Used, memory: u64) -> Report {
+    fn report(&mut self, mut used: Used, machine: Machine) -> Report {
         let now = crate::vitals::unix_time() as i64;
-        let cores = std::thread::available_parallelism().map_or(1, usize::from) as f64;
         let mut out: Vec<Container> = Vec::with_capacity(self.containers.len());
         for (id, c) in &mut self.containers {
             let mut row = c.row.clone();
-            row.status = c.details.state.status(now);
+            if c.described {
+                row.status = c.details.state.status(now);
+            }
             if row.state == "running" {
-                c.measure(&mut row, used.remove(id).flatten(), memory, cores);
+                c.measure(&mut row, used.remove(id).flatten(), machine);
             } else {
                 c.last = None;
             }
@@ -460,18 +555,16 @@ impl Session {
 }
 
 impl Entry {
+    /// What the list says of a container.
+    fn listed(c: Listed) -> Entry {
+        let name = c.names.unwrap_or_default().into_iter().next().unwrap_or_default();
+        let row = Container { state: c.state, status: c.status, ..Container::named(&c.id, &name, c.labels.as_ref()) };
+        Entry { row, ..Entry::default() }
+    }
+
     fn update(&mut self, id: &str, d: Details, host_root: &str) {
-        // Runtipi names containers <project>-<service>-1, so at phone width
-        // three Immich containers all truncate to the same thing. The Compose
-        // label has the service's name on its own.
-        let full_name = d.name.trim_start_matches('/').to_string();
-        let (service, project) = d.config.labels.as_ref().map_or(("", ""), |l| (&l.service, &l.project));
         let health = d.state.health();
         self.row = Container {
-            id: id.chars().take(12).collect(),
-            name: if service.is_empty() { full_name.clone() } else { service.into() },
-            full_name,
-            project: project.into(),
             state: d.state.status.clone(),
             health,
             ports: ports(&d.network_settings),
@@ -481,7 +574,7 @@ impl Entry {
                 (Some(h), Some("unhealthy")) => h.failing_streak,
                 _ => 0,
             },
-            ..Container::default()
+            ..Container::named(id, &d.name, d.config.labels.as_ref())
         };
         #[cfg(target_os = "linux")]
         if d.state.pid != self.details.state.pid || self.books.is_none() {
@@ -493,12 +586,13 @@ impl Entry {
         let _ = host_root;
         self.details = d;
         self.looked_at = Some(Instant::now());
+        (self.described, self.failed) = (true, false);
     }
 
     /// Fills in the figures. Rates cover the time since the last reading; the
     /// first one of a container, and the first after it restarted and its
     /// counters with it, have nothing to compare against and read zero.
-    fn measure(&mut self, row: &mut Container, used: Option<(Instant, Usage)>, memory: u64, cores: f64) {
+    fn measure(&mut self, row: &mut Container, used: Option<(Instant, Usage)>, machine: Machine) {
         let Some((at, u)) = used else {
             row.no_stats = true;
             self.last = None;
@@ -511,12 +605,12 @@ impl Entry {
             Some(now?.saturating_sub(then) as f64 / dt)
         };
         let cpu = grown(u.cpu_ns, |u| u.cpu_ns).unwrap_or(0.0) / 1e9;
-        row.cpu = round2(cpu.min(cores) * 100.0);
+        row.cpu = round2(cpu.min(u.cores.map_or(machine.cores, |c| c as usize) as f64) * 100.0);
         row.mem_used = u.memory;
-        row.mem_limit = match self.details.host_config.memory {
-            0 => memory,
-            limit => limit.min(memory),
-        };
+        row.mem_limit = u.limit.unwrap_or(match self.details.host_config.memory {
+            0 => machine.memory,
+            limit => limit.min(machine.memory),
+        });
         if row.mem_limit > 0 {
             row.mem_percent = round2(u.memory as f64 / row.mem_limit as f64 * 100.0);
         }

@@ -75,12 +75,14 @@ for it, and every rate in it is the average since the one before.
   minutes at most.
 - **An index** beside each file has 12 bytes per record: the time, the two numbers the timeline draws, and where its
   block starts. A month of it is a megabyte, read when somebody opens the timeline, so no history is kept in memory.
-  Picking a moment unpacks the one block it is in. An index that is missing is made again from the records, which is also
-  how files from versions before 0.6 are read.
+  Picking a moment unpacks the one block it is in. An index that is missing or damaged is made again from the records,
+  which is also how files from versions before 0.6 are read. A power cut hits the end of the last file, so at every start
+  the last block of the last two is compared with what their index says.
 - **Zoomed out** past one point per pixel, each point is the busiest record in its stretch: averaging would sand off the
   spike you went looking for. The stretches are cut at fixed times, so the line does not shimmer as the clock moves.
 - **The clock.** A record dated more than five minutes ahead is refused, and files dated in the future are ignored: a
-  board that boots a year ahead before NTP catches up would otherwise stop history for a year.
+  board that boots a year ahead before NTP catches up would otherwise stop history for a year. For the same reason nothing
+  is deleted in the first hour after a start, when a wrong clock would make all of it look too old.
 - **Turning it off** keeps what there is. Turning it back on picks it up again, minus what has aged out.
 
 The storage map has no history beyond one earlier size for each folder. Folders are measured on demand, not over time.
@@ -100,9 +102,11 @@ buffer, and the entries of each batch are looked at in the order of their inode 
 the disk, whereas ext4 lists them by a hash of their names. On Windows `GetFileInformationByHandleEx` returns names and
 sizes together, so no file is opened at all.
 
-**Sizes are space on disk**, so they match `du`, and a file with several names is counted once per walk. Links and mount
-points are never followed, junctions on Windows included. A folder that could not be read is counted, and the card says
-so: a total that is quietly 300 GB short is worse than one that says it is incomplete.
+**Sizes are space on disk**, so they match `du`, and a file with several names is counted once per walk. Links are never
+followed, junctions on Windows included. Another filesystem mounted in a folder is not part of it. A folder of the same
+one that is mounted in a second place, with `mount --bind`, looks like any other and counts in both. A folder that could
+not be read, or not to its end, is counted, and the card says so: a total that is quietly 300 GB short is worse than one
+that says it is incomplete.
 
 **One queue, one thread.** Folders somebody is waiting for go first, then stale ones, then those measured ahead of time.
 A folder inside one that is queued or being walked is left to that walk. Queueing 20,000 folders at once takes tens of
@@ -147,14 +151,16 @@ to be read again either. Each walk counts a file at the first of its names it me
 track, and a name that turns up again is not even looked at, since a listing comes with the inode numbers.
 
 **What it cannot see** is a file being written to in place, which changes nothing about its folder. Files written in the
-last 48 hours, and those over 64 MB, are listed by name and looked at every time: that is where such writes nearly always
-land. A folder with more than 32 of them is read in full. What is left — a small file untouched for two days and then
-written in place — is counted at its old size until the next full walk, at most seven days later. **Rescan** always
-reads everything.
+last 48 hours, those over 64 MB, and those over 1 GB with their holes counted, as disk images are, get listed by name and
+looked at every time: that is where such writes nearly always land. A folder with more than 32 of them is read in full.
+What is left — a small file untouched for two days and then written in place — is counted at its old size until the next
+full walk, at most seven days later. **Rescan** always reads everything, and has the next walk of the folders above do
+the same.
 
 A second name given to an old file is the other awkward case, because the folder that already counted it does not change.
-The file's own ctime gives it away. When more than 0.5% of the size, or 1 GB, may have been counted twice, the walk is
-done again in full.
+The file's own ctime gives it away. When more than 0.5% of the size, or 1 GB, may have been counted twice since the last
+full walk, the walk is done again in full. A file that had several names before is not in doubt, since it is in the lists
+of its folders. That spares a row of hard-linked backups, where every file gets another name every night.
 
 A folder changed within two seconds of being read is not trusted, since old ext4 filesystems keep whole seconds. The
 index is only used where ctime can be relied on: ext2/3/4, XFS, Btrfs, F2FS and tmpfs. Every block of it carries a
@@ -212,8 +218,9 @@ What a request has to pass:
   `KANSHI_ALLOWED_HOSTS`.
 - It comes from kanshi's own page: same origin, and a header no form on another site can send. The page itself refuses to
   change anything from inside a frame.
-- It does not come through a proxy, since that hides who is asking. `KANSHI_SETTINGS=all` allows it, for a proxy that has
-  a login of its own.
+- It does not come through a proxy, since that hides who is asking. A proxy shows by the headers it adds, or by speaking
+  HTTP/1.0, which browsers do not. One that shows by neither cannot be told apart, so the README asks for a header.
+  `KANSHI_SETTINGS=all` allows proxies, for one that has a login of its own.
 
 Changing the access mode so that the page would lose its own connection asks first. What is saved goes to `dashboard.env`,
 next to `kanshi.env`, and wins over the environment: the Compose file sets every variable, so the other way round nothing
