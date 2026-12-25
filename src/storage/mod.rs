@@ -577,17 +577,18 @@ impl Scanner {
         // It never goes back to normal: Linux lets nobody raise a priority
         // again, so the thread ends with the queue.
         sys::yield_to_others(false);
-        let (mut idle, mut saved, mut meter) = (false, Instant::now(), Meter::new());
-        while let Some((key, job, cancel)) = self.next() {
+        let (mut idle, mut saved, mut meter) = (false, Instant::now(), None);
+        while let Some((key, job, cancel)) = self.next(&mut meter) {
             let background = job.kind == Kind::Background;
             if idle != background {
                 idle = background;
                 sys::yield_to_others(idle);
-                meter = Meter::new(); // the two are not measured alike
+                meter = None; // the two are not measured alike
             }
+            let meter = meter.get_or_insert_with(Meter::new);
             // The panic has been printed. One folder it cannot get through must
             // not be the end of measuring all others.
-            let walk = AssertUnwindSafe(|| self.walk_one(&key, &job, &cancel, &mut meter));
+            let walk = AssertUnwindSafe(|| self.walk_one(&key, &job, &cancel, meter));
             if panic::catch_unwind(walk).is_err() {
                 lock(&self.state).queue.current = None;
             }
@@ -600,7 +601,7 @@ impl Scanner {
 
     /// Takes the next folder to walk. When there is none to start now, the
     /// cache is saved and the thread is done.
-    fn next(&self) -> Option<(String, Job, Arc<Cancel>)> {
+    fn next(&self, meter: &mut Option<Meter>) -> Option<(String, Job, Arc<Cancel>)> {
         loop {
             let kind = lock(&self.state).queue.next_kind();
             let held = kind == Some(Kind::Background) && dir::disk_busy();
@@ -609,6 +610,13 @@ impl Scanner {
             }
             let mut s = lock(&self.state);
             if s.closed || s.queue.next_kind().is_none() || held && s.queue.next_kind() == kind {
+                if meter.is_some() {
+                    // It makes room in memory once more as it goes, and what
+                    // two threads ask for at a time could be more than there is.
+                    drop(s);
+                    *meter = None;
+                    continue;
+                }
                 s.walking = false;
                 return None;
             }
