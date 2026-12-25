@@ -385,6 +385,8 @@ fn switching_refresh_off_drops_what_it_had_queued() {
     s.enqueue(s.refreshable(vec![roots::key(&disk.path().join("a").to_string_lossy())]));
     s.configure(&cfg.settings);
     assert!(s.status().scanning);
+    lock(&s.state).walking = false; // as when the disk is too busy
+    assert_eq!((s.status().scanning, s.status().queued), (false, 1));
     cfg.settings.storage_refresh = false;
     s.configure(&cfg.settings);
     assert!(!s.status().scanning);

@@ -302,7 +302,8 @@ impl Scanner {
         let current = s.queue.current.as_ref();
         let done = self.done.load(Relaxed);
         Status {
-            scanning: current.is_some() || s.queue.len() > 0,
+            // What waits for the disk to be less busy waits without a thread.
+            scanning: s.walking && (current.is_some() || s.queue.len() > 0),
             current: current.map(|c| c.job.label.clone()),
             queued: s.queue.len(),
             progress: current.filter(|_| s.total > 0).map(|_| Progress {
