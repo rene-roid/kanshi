@@ -645,6 +645,42 @@ mod index_walks {
         assert!(over[0] > 0 && over.iter().all(|n| *n < before / 200), "{over:?}");
     }
 
+    /// A new name for every file, every night. With nothing counted twice it
+    /// takes no second walk.
+    #[test]
+    fn a_row_of_backups_is_walked_once() {
+        for rel in ["all/s0", "all"] {
+            let mut b = Bench::new();
+            b.doubt = walk::DOUBT;
+            let folder = |s: &str, i: usize| format!("all/{s}/d{}/e{i}", i % 20);
+            let back_up = |b: &Bench| {
+                for i in 0..600 {
+                    fs::create_dir_all(b.at(&folder("s0", i))).unwrap();
+                    for f in ["f", "g"] {
+                        let [from, to] = ["s1", "s0"].map(|s| b.at(&folder(s, i)).join(f));
+                        fs::hard_link(from, to).unwrap();
+                    }
+                }
+            };
+            for i in 0..600 {
+                b.old_file(&format!("{}/f", folder("s1", i)), 5000);
+                b.old_file(&format!("{}/g", folder("s1", i)), 5000);
+            }
+            back_up(&b);
+            b.walk_in(rel, false, true);
+            for night in 0..3 {
+                fs::remove_dir_all(b.at("all/s1")).unwrap();
+                fs::rename(b.at("all/s0"), b.at("all/s1")).unwrap();
+                back_up(&b);
+                let (found, looked) = b.walk_in(rel, false, true);
+                let (truth, all) = b.walk_in(rel, true, false);
+                assert_eq!(found, truth);
+                // It may go through the index twice, but not through the files.
+                assert!(looked < all * 3 / 2, "{rel}, night {night}: {looked}, and there are {all}");
+            }
+        }
+    }
+
     /// Written to in place, an old file is only noticed by a full walk.
     #[test]
     fn what_a_full_walk_finds_is_not_lost_on_the_folders_above() {

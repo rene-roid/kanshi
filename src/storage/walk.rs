@@ -145,6 +145,10 @@ impl Walk<'_> {
             links: Links::new(old.as_ref().map(|o| o.head.pass_at - self.racy.as_nanos() as i64), ordinary),
             old,
             new,
+            reused: 0,
+            looked_back: false,
+            key: key.clone(),
+            started: now,
             path: key.clone(),
             excluded: self.excluded.iter().filter(|e| **e != key && below(&key, e)).cloned().collect(),
             rd: Reader::new(),
@@ -171,10 +175,14 @@ impl Walk<'_> {
             let next = pass.folder(At::In(&frame.dir, name), kid.ctime, known, place, self)?;
             stack.extend(next);
         }
-        let Pass { mut nodes, links, new, .. } = pass;
-        total(&mut nodes);
-        let doubt = before + links.doubt();
-        let doubtful = doubt > nodes[0].size / self.doubt || doubt > DOUBT_BYTES;
+        total(&mut pass.nodes);
+        let most = (pass.nodes[0].size / self.doubt).min(DOUBT_BYTES);
+        if pass.doubt(before) > most {
+            pass.look_back(self)?;
+        }
+        let doubt = pass.doubt(before);
+        let doubtful = doubt > most;
+        let Pass { nodes, new, .. } = pass;
         if let (Some(mut new), Some(store)) = (new, self.index.as_deref_mut()) {
             new.head.doubt = doubt;
             if doubtful {
@@ -252,6 +260,12 @@ struct Pass {
     links: Links,
     old: Option<Stream>,
     new: Option<Writer>,
+    /// Bytes taken from the last walk without looking at the files again.
+    reused: u64,
+    looked_back: bool,
+    /// The folder the walk started at, as a cache key, and when.
+    key: String,
+    started: i64,
     /// The folder being walked, as a cache key. Only kept while there are
     /// folders to leave out.
     path: String,
@@ -311,6 +325,9 @@ impl Pass {
     /// last walk made of it.
     fn folder(&mut self, at: At, ctime: i64, known: bool, place: Place, w: &mut Walk) -> Result<Option<Frame>, Stop> {
         w.pace.step()?;
+        if self.links.crowded() {
+            self.look_back(w)?;
+        }
         let (record, mut old) = self.spare.pop().unwrap_or_default();
         old.clear();
         if known {
@@ -341,6 +358,30 @@ impl Pass {
                 Ok(None)
             }
         }
+    }
+
+    /// How much may have been counted twice, `before` this walk or in it. One
+    /// of the two times is always in a folder that was not read.
+    fn doubt(&self, before: u64) -> u64 {
+        (before + self.links.doubt()).min(self.reused)
+    }
+
+    /// Goes through the last walk's index once more for the files it knew more
+    /// than one name of. Those are not in doubt, however many names they gain
+    /// or lose: wherever they are, it is not as a file with a single name. In a
+    /// row of backups that is nearly all of them, every night.
+    fn look_back(&mut self, w: &mut Walk) -> Result<(), Stop> {
+        if std::mem::replace(&mut self.looked_back, true) {
+            return Ok(());
+        }
+        let last = w.index.as_deref().and_then(|s| s.open(&self.key, self.dev, self.started));
+        let (Some(mut last), mut r) = (last, Record::default()) else { return Ok(()) };
+        while last.next(&mut r) {
+            w.pace.step()?;
+            r.links.iter().for_each(|(ino, _)| self.links.known_before(*ino));
+        }
+        self.links.settle();
+        Ok(())
     }
 
     /// Takes a folder that has not changed from its record. Its files are not
@@ -395,6 +436,7 @@ impl Pass {
             }
             dir = Some(d);
         }
+        self.reused += now.size;
         let linked: u64 = now.links.iter().filter(|(ino, _)| self.links.first_known(*ino)).map(|(_, size)| size).sum();
         Ok(Some(Found { size: now.size + linked, dir, unreadable: false }))
     }
@@ -482,7 +524,8 @@ fn is_excluded(excluded: &[String], path: &str, name: &[u8]) -> bool {
 /// next to nothing.
 struct Links {
     /// How many names of each file have turned up, sixteen inodes together:
-    /// files made together have inodes next to each other.
+    /// files made together have inodes next to each other. The top bit is for
+    /// the ones the last walk knew more than one name of.
     met: HashMap<u64, [u8; 16], BuildHasherDefault<InodeHasher>>,
     /// Files changed after this may have been given another name since the last
     /// walk. None when everything is read.
@@ -508,7 +551,8 @@ struct Known {
 
 const UNIT: u64 = 512;
 const HOT: u32 = 1 << 31;
-const MOST_ASKED: usize = 50_000;
+const MET: u8 = 0x7f;
+const MOST_ASKED: usize = if cfg!(test) { 500 } else { 50_000 };
 const MOST_KNOWN: usize = 100_000;
 
 impl Links {
@@ -518,7 +562,7 @@ impl Links {
 
     /// Whether this is the first name of the file, so the one to count.
     fn first(&mut self, m: &Meta, hot: bool) -> bool {
-        if self.since.is_some_and(|since| m.ctime > since) {
+        if self.since.is_some_and(|since| m.ctime > since) && self.met(m.ino) <= MET {
             if self.asked.len() < MOST_ASKED {
                 self.asked.insert(m.ino, (m.links, m.size));
             } else {
@@ -536,8 +580,28 @@ impl Links {
     /// The same for a file the index has as one of several names.
     fn first_known(&mut self, ino: u64) -> bool {
         let n = &mut self.met.entry(ino / 16).or_default()[(ino % 16) as usize];
-        *n = n.saturating_add(1);
-        *n == 1
+        *n += u8::from(*n & MET < MET);
+        *n & MET == 1
+    }
+
+    fn met(&self, ino: u64) -> u8 {
+        self.met.get(&(ino / 16)).map_or(0, |n| n[(ino % 16) as usize])
+    }
+
+    fn known_before(&mut self, ino: u64) {
+        self.met.entry(ino / 16).or_default()[(ino % 16) as usize] |= !MET;
+    }
+
+    /// Takes the ones known before off the list.
+    fn settle(&mut self) {
+        let mut asked = std::mem::take(&mut self.asked);
+        asked.retain(|ino, _| self.met(*ino) <= MET);
+        self.asked = asked;
+    }
+
+    /// Whether there will soon be no room for more to ask about.
+    fn crowded(&self) -> bool {
+        self.asked.len() > MOST_ASKED / 2
     }
 
     /// The size of a file and whether it is hot, when it has been looked at
@@ -557,8 +621,7 @@ impl Links {
     /// and have others that did not turn up. One may be in a folder that was
     /// not read, or it may be outside the walk.
     fn doubt(&self) -> u64 {
-        let met = |ino: u64| self.met.get(&(ino / 16)).map_or(0, |n| n[(ino % 16) as usize]);
-        let short = |ino: u64, links: u32| u32::from(met(ino)) < links.min(u8::MAX.into());
+        let short = |ino: u64, links: u32| u32::from(self.met(ino) & MET) < links.min(MET.into());
         let asked = self.asked.iter().filter(|(ino, (links, _))| short(**ino, *links));
         asked.map(|(_, (_, size))| size).sum::<u64>() + self.unasked
     }
@@ -629,5 +692,15 @@ mod tests {
         assert!(l.first(&file(3, 1000, 101), false));
         (0..300).for_each(|_| assert!(!l.first_known(3)));
         assert_eq!(l.doubt(), 0);
+
+        // One of several the last time cannot be anywhere as the only one.
+        assert!(l.first(&file(4, 3, 101), false) && l.first(&file(5, 3, 101), false));
+        assert_eq!(l.doubt(), 2048);
+        l.known_before(5);
+        l.known_before(6);
+        l.settle();
+        assert_eq!(l.doubt(), 1024);
+        assert!(l.first(&file(6, 3, 101), false) && !l.first_known(6));
+        assert_eq!(l.doubt(), 1024);
     }
 }
