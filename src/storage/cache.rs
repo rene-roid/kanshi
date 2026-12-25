@@ -224,7 +224,7 @@ impl Cache {
 /// Whether a folder listed at `at` is still worth keeping fresh, and so worth
 /// remembering.
 fn lately(at: i64, now: i64) -> bool {
-    now - at < OPENED_FOR
+    (now - at).abs() < OPENED_FOR // the clock may have been ahead
 }
 
 /// How old a size may get before it is measured again with nobody looking. A
@@ -462,6 +462,8 @@ mod tests {
         c.opened(&key("a"), now - 10 * 86_400);
         c.opened(&key("b"), now - 86_400);
         c.opened(&key("c"), now - 15 * 86_400);
+        c.put(&key("top"), sized(5, 10));
+        c.opened(&key(""), now + 15 * 86_400); // as the clock had it for a while
         let (due, next) = c.due(now, six);
         assert_eq!(due, [key("b/ahead"), key("b/x"), key("a/old")]);
         assert_eq!(next, Some(now + HOUR), "the huge one, a day after it was last measured");
